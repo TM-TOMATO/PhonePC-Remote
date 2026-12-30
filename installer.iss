@@ -2,7 +2,7 @@
 ; PhonePC Remote Windows Setup Installer
 
 #define MyAppName "PhonePC Remote"
-#define MyAppVersion "2.3.1"
+#define MyAppVersion "2.3.2"
 #define MyAppPublisher "PhonePC Remote"
 #define MyAppURL "https://github.com/TM-TOMATO/PhonePC-Remote"
 #define MyAppExeName "PhonePC_Remote.exe"
