@@ -1,5 +1,5 @@
 /* ==========================================================================
-   PhonePC Remote - Client Controller v2.3.1
+   PhonePC Remote - Client Controller v2.3.2
    Features:
    - Auth (ID/PIN & QR Camera Scanner)
    - Screen Mirroring (MJPEG) & Touchpad (Direct + Trackpad)
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.3.1';
+  const APP_VERSION = '2.3.2';
   const RELEASES_PAGE = 'https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest';
   const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.downloadAndInstallApk === 'function');
 

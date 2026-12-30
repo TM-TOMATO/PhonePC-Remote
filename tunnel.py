@@ -38,6 +38,10 @@ NOT_ROUTED = 530                     # Cloudflare's answer for a tunnel it does 
 READY_TIMEOUT = 1800                 # then a new tunnel is requested. Each new one waits in line again.
 UNCHECKABLE_SECONDS = 20             # this network allows neither check: show the address anyway
 READY_POLL = 1
+# Cloudflare's servers learn about a tunnel one after the other: for some seconds one answers
+# and the next still does not know it. The address counts once it was served this often in a row.
+READY_STREAK = 4
+SETTLE_SECONDS = 20                  # the name exists but Cloudflare cannot be asked: wait this long
 STABLE_SECONDS = 60
 ERROR_BAD_EXE = 193  # not a valid application, e.g. a broken download
 
@@ -82,11 +86,18 @@ def is_name_published(host):
     return known
 
 
-def edge_status(host, timeout=6):
+def edge_addresses():
+    try:
+        found = socket.getaddrinfo(TUNNEL_DOMAIN, 443, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    return sorted({entry[4][0] for entry in found})
+
+
+def edge_status(host, address, timeout=6):
     """HTTP status Cloudflare gives for this tunnel name, 0 if it could not be asked.
     The request goes straight to an address of the tunnel domain: no resolver hears the new name."""
     try:
-        address = socket.gethostbyname(TUNNEL_DOMAIN)
         context = ssl.create_default_context()
         connection = http.client.HTTPSConnection(host, 443, timeout=timeout, context=context)
         connection.sock = context.wrap_socket(
@@ -101,18 +112,21 @@ def edge_status(host, timeout=6):
         return 0
 
 
-def is_address_ready(host):
-    """True once phones can use the address, False while Cloudflare is not serving it yet,
-    None if neither check got an answer"""
+def address_state(host):
+    """How far Cloudflare is with a new address:
+    "served"    every server that was asked routes it to this PC
+    "waiting"   the name does not exist yet, or a server does not know the tunnel yet
+    "named"     the name exists, but Cloudflare's servers could not be asked from this network
+    "unknown"   neither could be asked"""
     published = is_name_published(host)
     if published is False:
-        return False
-    status = edge_status(host)
-    if status == NOT_ROUTED:
-        return False
-    if status:
-        return True
-    return None
+        return "waiting"
+    statuses = [edge_status(host, address) for address in edge_addresses()]
+    if NOT_ROUTED in statuses:
+        return "waiting"
+    if any(statuses):
+        return "served"
+    return "named" if published else "unknown"
 
 
 class _BasicLimits(ctypes.Structure):
@@ -274,13 +288,15 @@ class Tunnel:
 
         url_deadline = time.monotonic() + URL_TIMEOUT
         named_at = None  # when cloudflared first named its address
+        streak = 0       # how often in a row Cloudflare served it
+        settling_since = None
         while process.poll() is None:
             if self.url:
                 pause = 3
             elif named_at is None:
                 pause = 0.5
-            else:  # a wait that is long already is asked about less often
-                pause = READY_POLL * (5 if time.monotonic() - named_at > 30 else 1)
+            else:  # a wait that is long already is asked about less often, until the first success
+                pause = READY_POLL * (5 if not streak and time.monotonic() - named_at > 30 else 1)
             if self._wake.wait(pause):
                 return
             log = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.exists() else ""
@@ -298,14 +314,22 @@ class Tunnel:
             if named_at is None:
                 named_at = time.monotonic()
                 print("[Tunnel] Address received. Waiting until Cloudflare serves it...")
-            ready = is_address_ready(found[-1][len("https://"):])
-            waited = time.monotonic() - named_at
+            state = address_state(found[-1][len("https://"):])
             if self._wake.is_set() or process.poll() is not None:
                 return
-            if ready or (ready is None and waited > UNCHECKABLE_SECONDS):
-                print(f"[Tunnel] Address is {'ready' if ready else 'shown unchecked'} after {waited:.0f} seconds.")
+            now = time.monotonic()
+            streak = streak + 1 if state == "served" else 0
+            if state != "named":
+                settling_since = None
+            elif settling_since is None:
+                settling_since = now
+            unchecked = (state == "named" and now - settling_since > SETTLE_SECONDS) or (
+                state == "unknown" and now - named_at > UNCHECKABLE_SECONDS
+            )
+            if streak >= READY_STREAK or unchecked:
+                print(f"[Tunnel] Address is {'shown unchecked' if unchecked else 'ready'} after {now - named_at:.0f} seconds.")
                 self._set_url(found[-1])
-            elif waited > READY_TIMEOUT:
+            elif now - named_at > READY_TIMEOUT:
                 print("[Tunnel] Cloudflare never served the address.")
                 return
 

@@ -715,20 +715,22 @@ class TunnelTests(unittest.TestCase):
         self.assertIsNone(ask(lambda ident: None))         # silence
         self.assertIsNone(ask_name_server("127.0.0.1", "bad..name", 0.3, 9))
 
-    def test_address_is_ready_when_cloudflare_serves_it(self):
-        def ready(published, status):
+    def test_address_state(self):
+        def state(published, *statuses):
             with mock.patch.object(tunnel_module, "is_name_published", lambda host: published), \
-                    mock.patch.object(tunnel_module, "edge_status", lambda host: status):
-                return tunnel_module.is_address_ready("new-name.trycloudflare.com")
+                    mock.patch.object(tunnel_module, "edge_addresses", lambda: list(range(len(statuses)))), \
+                    mock.patch.object(tunnel_module, "edge_status", lambda host, address: statuses[address]):
+                return tunnel_module.address_state("new-name.trycloudflare.com")
 
-        self.assertIs(ready(True, 200), True)
-        self.assertIs(ready(None, 200), True)     # the name servers cannot be asked from this network
-        self.assertIs(ready(True, 502), True)     # served: the tunnel is known, the answer is the PC's business
-        self.assertIs(ready(False, 200), False)   # phones could not find the name yet
-        self.assertIs(ready(True, 530), False)    # the name exists, the tunnel is not known yet
-        self.assertIs(ready(None, 530), False)
-        self.assertIsNone(ready(True, 0))         # Cloudflare cannot be asked from this network
-        self.assertIsNone(ready(None, 0))
+        self.assertEqual(state(True, 200, 200), "served")
+        self.assertEqual(state(None, 200, 200), "served")    # the name servers cannot be asked from this network
+        self.assertEqual(state(True, 502, 0), "served")      # the tunnel is known; the answer is the PC's business
+        self.assertEqual(state(False, 200, 200), "waiting")  # phones could not find the name yet
+        self.assertEqual(state(True, 200, 530), "waiting")   # one server knows the tunnel, the next does not yet
+        self.assertEqual(state(None, 530, 530), "waiting")
+        self.assertEqual(state(True, 0, 0), "named")         # Cloudflare cannot be asked from this network
+        self.assertEqual(state(True), "named")
+        self.assertEqual(state(None, 0, 0), "unknown")
 
     def run_tunnel(self, checks, **limits):
         """Runs one tunnel whose address check gives these answers in turn, the last one for good"""
@@ -761,7 +763,7 @@ class TunnelTests(unittest.TestCase):
             asked.append(host)
             return answers.pop(0) if len(answers) > 1 else answers[0]
 
-        patches = {"BASE_DIR": Path(folder.name), "READY_POLL": 0.02, "is_address_ready": check, **limits}
+        patches = {"BASE_DIR": Path(folder.name), "READY_POLL": 0.02, "address_state": check, **limits}
         for name, value in patches.items():
             patcher = mock.patch.object(tunnel_module, name, value)
             patcher.start()
@@ -786,29 +788,43 @@ class TunnelTests(unittest.TestCase):
                 break
             time.sleep(0.02)
 
-    def test_address_is_shown_once_it_is_served(self):
-        tunnel, shown, thread, asked = self.run_tunnel([False, False, False, True])
+    def test_address_is_shown_once_it_is_served_steadily(self):
+        # One server answers before the others: a single success is not enough
+        checks = ["waiting", "waiting", "served", "waiting", "served", "served", "served", "served"]
+        tunnel, shown, thread, asked = self.run_tunnel(checks, READY_STREAK=3)
         self.wait_for(shown)
         self.assertEqual(shown, ["https://new-name.trycloudflare.com"])
-        self.assertEqual(asked, ["new-name.trycloudflare.com"] * 4)
+        self.assertEqual(asked, ["new-name.trycloudflare.com"] * 7)
         self.assertTrue(thread.is_alive())   # and the tunnel keeps running
 
     def test_address_that_is_never_served_is_not_shown(self):
-        tunnel, shown, thread, asked = self.run_tunnel([False], READY_TIMEOUT=0.2)
+        tunnel, shown, thread, asked = self.run_tunnel(["waiting"], READY_TIMEOUT=0.2)
         thread.join(3)
         self.assertFalse(thread.is_alive())  # the worker asks for a new tunnel next
         self.assertEqual(shown, [])
         self.assertGreater(len(asked), 2)
 
     def test_address_is_shown_when_it_cannot_be_checked(self):
-        tunnel, shown, thread, asked = self.run_tunnel([None], UNCHECKABLE_SECONDS=0.3)
+        tunnel, shown, thread, asked = self.run_tunnel(["unknown"], UNCHECKABLE_SECONDS=0.3)
         time.sleep(0.1)
         self.assertEqual(shown, [])
         self.wait_for(shown)
         self.assertEqual(shown, ["https://new-name.trycloudflare.com"])
 
+    def test_named_address_is_shown_after_settling(self):
+        # The name exists but Cloudflare's servers cannot be asked: the long wait before does not count
+        checks = ["waiting"] * 10 + ["named"]
+        tunnel, shown, thread, asked = self.run_tunnel(checks, UNCHECKABLE_SECONDS=0.05, SETTLE_SECONDS=0.3)
+        for _ in range(100):
+            if len(asked) > 12:
+                break
+            time.sleep(0.01)
+        self.assertEqual(shown, [])
+        self.wait_for(shown)
+        self.assertEqual(shown, ["https://new-name.trycloudflare.com"])
+
     def test_closing_the_tunnel_ends_the_wait(self):
-        tunnel, shown, thread, asked = self.run_tunnel([False])
+        tunnel, shown, thread, asked = self.run_tunnel(["waiting"])
         time.sleep(0.1)
         tunnel.refresh()
         thread.join(3)
