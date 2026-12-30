@@ -26,8 +26,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 import rendezvous
 
-APP_VERSION = "2.3.0"
-ANDROID_VERSION_CODE = 230
+APP_VERSION = "2.3.1"
+ANDROID_VERSION_CODE = 231
 
 
 def _port():

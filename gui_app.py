@@ -358,7 +358,7 @@ class PhonePCApp(tk.Tk):
             self.conn_type_lbl.configure(text=f"🌍 인터넷 터널 활성화 (LTE/외부 어디서나):\n{self.tunnel.url}", fg="#38bdf8")
         else:
             self.conn_type_lbl.configure(
-                text="🌍 인터넷 터널 주소를 받는 중입니다. 잠시만 기다려 주세요...\n(그동안 QR 코드는 동일 Wi-Fi 주소로 연결됩니다)", fg="#facc15"
+                text="🌍 인터넷 터널 주소가 열리기를 기다리는 중입니다 (보통 몇 초, 길면 몇 분)...\n(그동안 QR 코드는 동일 Wi-Fi 주소로 연결됩니다)", fg="#facc15"
             )
 
         qr = qrcode.QRCode(box_size=6, border=1)

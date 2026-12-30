@@ -13,11 +13,15 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -34,7 +38,8 @@ import rendezvous
 from audio_streamer import Resampler, to_stereo
 from host_core import HostConfig, HostEvents, HostServer, LoginLimiter, TrustedDevices, clean_name
 from server import CliEvents, CliServer
-from tunnel import PUBLIC_URL, Tunnel, is_own_command
+import tunnel as tunnel_module
+from tunnel import PUBLIC_URL, Tunnel, ask_name_server, is_own_command
 
 
 class FakeController:
@@ -672,6 +677,143 @@ class TunnelTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(started, [1])
         tunnel.stop()
+
+    def name_server(self, make_answer):
+        """A name server on this PC that answers each question with make_answer(id)"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(5)
+        self.addCleanup(sock.close)
+
+        def serve():
+            try:
+                while True:
+                    data, sender = sock.recvfrom(1500)
+                    answer = make_answer(struct.unpack(">H", data[:2])[0])
+                    if answer:
+                        sock.sendto(answer, sender)
+            except OSError:
+                pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        return sock.getsockname()[1]
+
+    def test_name_server_answer(self):
+        def header(flags, answers):
+            return lambda ident: struct.pack(">HHHHHH", ident, flags, 1, answers, 0, 0)
+
+        def ask(make_answer):
+            return ask_name_server("127.0.0.1", "new-name.trycloudflare.com", 0.3, self.name_server(make_answer))
+
+        self.assertIs(ask(header(0x8400, 2)), True)        # its own answer: two addresses
+        self.assertIs(ask(header(0x8403, 0)), False)       # its own answer: no such name
+        self.assertIsNone(ask(header(0x8400, 0)))          # the name exists without an address
+        self.assertIsNone(ask(header(0x8003, 0)))          # hearsay from a resolver in between
+        self.assertIsNone(ask(header(0x8405, 0)))          # refused
+        self.assertIsNone(ask(lambda ident: struct.pack(">HHHHHH", ident ^ 1, 0x8400, 1, 2, 0, 0)))
+        self.assertIsNone(ask(lambda ident: b"\x00"))
+        self.assertIsNone(ask(lambda ident: None))         # silence
+        self.assertIsNone(ask_name_server("127.0.0.1", "bad..name", 0.3, 9))
+
+    def test_address_is_ready_when_cloudflare_serves_it(self):
+        def ready(published, status):
+            with mock.patch.object(tunnel_module, "is_name_published", lambda host: published), \
+                    mock.patch.object(tunnel_module, "edge_status", lambda host: status):
+                return tunnel_module.is_address_ready("new-name.trycloudflare.com")
+
+        self.assertIs(ready(True, 200), True)
+        self.assertIs(ready(None, 200), True)     # the name servers cannot be asked from this network
+        self.assertIs(ready(True, 502), True)     # served: the tunnel is known, the answer is the PC's business
+        self.assertIs(ready(False, 200), False)   # phones could not find the name yet
+        self.assertIs(ready(True, 530), False)    # the name exists, the tunnel is not known yet
+        self.assertIs(ready(None, 530), False)
+        self.assertIsNone(ready(True, 0))         # Cloudflare cannot be asked from this network
+        self.assertIsNone(ready(None, 0))
+
+    def run_tunnel(self, checks, **limits):
+        """Runs one tunnel whose address check gives these answers in turn, the last one for good"""
+        output = contextlib.redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+
+        class FakeProcess:
+            _handle = 0
+
+            def __init__(self, command, **options):
+                Path(command[-1]).write_text("INF |  https://new-name.trycloudflare.com  |", encoding="utf-8")
+                self.ended = False
+
+            def poll(self):
+                return 0 if self.ended else None
+
+            def kill(self):
+                self.ended = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        answers = list(checks)
+        asked = []
+
+        def check(host):
+            asked.append(host)
+            return answers.pop(0) if len(answers) > 1 else answers[0]
+
+        patches = {"BASE_DIR": Path(folder.name), "READY_POLL": 0.02, "is_address_ready": check, **limits}
+        for name, value in patches.items():
+            patcher = mock.patch.object(tunnel_module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(tunnel_module.subprocess, "Popen", FakeProcess)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        shown = []
+        tunnel = Tunnel(1, shown.append)
+        tunnel.exe = Path(sys.executable)
+        tunnel._job = types.SimpleNamespace(add=lambda process: None)
+        thread = threading.Thread(target=tunnel._run_once, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(tunnel.stop)
+        return tunnel, shown, thread, asked
+
+    def wait_for(self, shown):
+        for _ in range(150):
+            if shown:
+                break
+            time.sleep(0.02)
+
+    def test_address_is_shown_once_it_is_served(self):
+        tunnel, shown, thread, asked = self.run_tunnel([False, False, False, True])
+        self.wait_for(shown)
+        self.assertEqual(shown, ["https://new-name.trycloudflare.com"])
+        self.assertEqual(asked, ["new-name.trycloudflare.com"] * 4)
+        self.assertTrue(thread.is_alive())   # and the tunnel keeps running
+
+    def test_address_that_is_never_served_is_not_shown(self):
+        tunnel, shown, thread, asked = self.run_tunnel([False], READY_TIMEOUT=0.2)
+        thread.join(3)
+        self.assertFalse(thread.is_alive())  # the worker asks for a new tunnel next
+        self.assertEqual(shown, [])
+        self.assertGreater(len(asked), 2)
+
+    def test_address_is_shown_when_it_cannot_be_checked(self):
+        tunnel, shown, thread, asked = self.run_tunnel([None], UNCHECKABLE_SECONDS=0.3)
+        time.sleep(0.1)
+        self.assertEqual(shown, [])
+        self.wait_for(shown)
+        self.assertEqual(shown, ["https://new-name.trycloudflare.com"])
+
+    def test_closing_the_tunnel_ends_the_wait(self):
+        tunnel, shown, thread, asked = self.run_tunnel([False])
+        time.sleep(0.1)
+        tunnel.refresh()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(shown, [])
 
 
 class UpdateTests(unittest.TestCase):
