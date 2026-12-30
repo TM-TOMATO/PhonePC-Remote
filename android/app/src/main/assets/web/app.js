@@ -1,5 +1,5 @@
 /* ==========================================================================
-   PhonePC Remote - Client Controller v2.3.0
+   PhonePC Remote - Client Controller v2.3.1
    Features:
    - Auth (ID/PIN & QR Camera Scanner)
    - Screen Mirroring (MJPEG) & Touchpad (Direct + Trackpad)
@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.3.0';
+  const APP_VERSION = '2.3.1';
   const RELEASES_PAGE = 'https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest';
   const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.downloadAndInstallApk === 'function');
 
@@ -1240,11 +1240,17 @@
     }
 
     if (currentAuthToken) {
-      showAuthError('저장된 PC에 연결하지 못했습니다.\n• PC가 켜져 있고 PhonePC Remote가 실행 중인지 확인하세요.\n• PC 프로그램이 방금 다시 시작되었다면 1분쯤 뒤에 다시 시도해 주세요. 새 주소를 자동으로 찾습니다.\n• 계속 안 되면 PC와 같은 Wi-Fi에 연결하거나, PC 화면의 QR 코드를 한 번 스캔하세요.'
+      showAuthError('저장된 PC에 연결하지 못했습니다.\n• PC가 켜져 있고 PhonePC Remote가 실행 중인지 확인하세요.\n• PC 프로그램이 방금 다시 시작되었다면 몇 분 뒤에 다시 시도해 주세요. 새 인터넷 주소가 열리면 자동으로 찾습니다.\n• 계속 안 되면 PC와 같은 Wi-Fi에 연결하거나, PC 화면의 QR 코드를 한 번 스캔하세요.'
         + (refusal ? '\n• 응답한 PC는 이 스마트폰의 등록을 찾지 못했습니다. PC에서 등록을 해제했다면 QR 코드로 연결한 뒤 [PC 저장]을 다시 눌러 주세요.' : ''));
       return;
     }
-    showAuthError(`PC에 연결할 수 없습니다 (${getServerAddress().host}).\n• PC 프로그램이 켜져 있는지 확인하세요.\n• 같은 Wi-Fi인 경우 PC 주소(예: 192.168.0.2:8080)를 입력하세요.\n• PC 화면의 QR 코드를 스캔하면 주소가 자동 입력됩니다.`);
+    const target = getServerAddress();
+    // A tunnel address that is only seconds old is not served yet, and the phone's network
+    // then remembers for about a minute that it does not exist
+    const tunnelHint = guessProto(target.host) === 'https:'
+      ? '\n• PC 프로그램을 방금 켰다면 인터넷 주소가 열릴 때까지 몇 분 걸릴 수 있습니다. PC 창에 인터넷 주소가 표시된 뒤 QR 코드를 다시 스캔하세요.'
+      : '';
+    showAuthError(`PC에 연결할 수 없습니다 (${target.host}).\n• PC 프로그램이 켜져 있는지 확인하세요.${tunnelHint}\n• 같은 Wi-Fi인 경우 PC 주소(예: 192.168.0.2:8080)를 입력하세요.\n• PC 화면의 QR 코드를 스캔하면 주소가 자동 입력됩니다.`);
   }
 
   // Single entry point for every login. The credentials given here go to the given host only.

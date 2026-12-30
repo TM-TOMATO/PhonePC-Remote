@@ -3,8 +3,8 @@
 <!-- aapt2 needs the package attribute. Gradle ignores it and uses the identical namespace in build.gradle. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.phonepc.remote"
-    android:versionCode="230"
-    android:versionName="2.3.0">
+    android:versionCode="231"
+    android:versionName="2.3.1">
 
     <!-- Target Android 7.0 (API 24) up to Android 14 (API 34) -->
     <uses-sdk

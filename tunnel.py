@@ -1,14 +1,19 @@
 """
 PhonePC Remote - Cloudflare quick tunnel (works across different routers/LTE).
-Starts cloudflared, reports its public address and restarts it when it dies.
+Starts cloudflared, reports its public address once it really works and restarts it when it dies.
 Only processes that belong to PhonePC Remote are ever ended.
 """
 
 import ctypes
 from ctypes import wintypes
+import http.client
 import json
 import os
 import re
+import secrets
+import socket
+import ssl
+import struct
 import subprocess
 import threading
 import time
@@ -23,8 +28,91 @@ LOST_MESSAGES = ("Unauthorized: Tunnel not found", "Register tunnel error from s
 
 FIRST_DELAY, MAX_DELAY = 3, 60
 URL_TIMEOUT = 30
+
+# cloudflared names the new address before Cloudflare serves it: usually seconds, but more than
+# ten minutes have been measured. A phone that tries it in between fails, and its network
+# remembers "no such name" for a minute.
+TUNNEL_DOMAIN = "trycloudflare.com"  # its own addresses serve every quick tunnel
+NAME_SERVERS = ("kevin.ns.cloudflare.com", "marjory.ns.cloudflare.com")
+NOT_ROUTED = 530                     # Cloudflare's answer for a tunnel it does not know yet
+READY_TIMEOUT = 1800                 # then a new tunnel is requested. Each new one waits in line again.
+UNCHECKABLE_SECONDS = 20             # this network allows neither check: show the address anyway
+READY_POLL = 1
 STABLE_SECONDS = 60
 ERROR_BAD_EXE = 193  # not a valid application, e.g. a broken download
+
+
+def ask_name_server(server, name, timeout=2.0, port=53):
+    """True if the name server has an address for name, False if it has none, None if it did not say"""
+    ident = secrets.randbits(16)
+    try:
+        labels = b"".join(bytes([len(part)]) + part.encode("ascii") for part in name.rstrip(".").split("."))
+        question = labels + b"\0" + struct.pack(">HH", 1, 1)  # A record, internet
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(struct.pack(">HHHHHH", ident, 0, 1, 0, 0, 0) + question, (server, port))
+            data = sock.recv(1500)
+    except (OSError, ValueError):
+        return None
+    if len(data) < 12:
+        return None
+    answer_id, flags, _, answers, _, _ = struct.unpack(">HHHHHH", data[:12])
+    is_authoritative, result = flags & 0x0400, flags & 0x000F
+    if answer_id != ident or not is_authoritative:
+        return None
+    if result == 0:
+        return True if answers else None
+    return False if result == 3 else None
+
+
+def is_name_published(host):
+    """Asks the tunnel domain's own name servers, which nobody caches from. Asking an ordinary
+    resolver too early would make it remember that the name does not exist."""
+    known = None
+    for name_server in NAME_SERVERS:
+        try:
+            server = socket.gethostbyname(name_server)
+        except OSError:
+            continue
+        answer = ask_name_server(server, host)
+        if answer:
+            return True
+        if answer is False:
+            known = False
+    return known
+
+
+def edge_status(host, timeout=6):
+    """HTTP status Cloudflare gives for this tunnel name, 0 if it could not be asked.
+    The request goes straight to an address of the tunnel domain: no resolver hears the new name."""
+    try:
+        address = socket.gethostbyname(TUNNEL_DOMAIN)
+        context = ssl.create_default_context()
+        connection = http.client.HTTPSConnection(host, 443, timeout=timeout, context=context)
+        connection.sock = context.wrap_socket(
+            socket.create_connection((address, 443), timeout=timeout), server_hostname=host
+        )
+        try:
+            connection.request("GET", "/api/version", headers={"User-Agent": "PhonePC-Remote"})
+            return connection.getresponse().status
+        finally:
+            connection.close()
+    except (OSError, http.client.HTTPException):
+        return 0
+
+
+def is_address_ready(host):
+    """True once phones can use the address, False while Cloudflare is not serving it yet,
+    None if neither check got an answer"""
+    published = is_name_published(host)
+    if published is False:
+        return False
+    status = edge_status(host)
+    if status == NOT_ROUTED:
+        return False
+    if status:
+        return True
+    return None
 
 
 class _BasicLimits(ctypes.Structure):
@@ -185,20 +273,40 @@ class Tunnel:
             self._job.add(process)
 
         url_deadline = time.monotonic() + URL_TIMEOUT
+        named_at = None  # when cloudflared first named its address
         while process.poll() is None:
-            if self._wake.wait(3 if self.url else 0.5):
+            if self.url:
+                pause = 3
+            elif named_at is None:
+                pause = 0.5
+            else:  # a wait that is long already is asked about less often
+                pause = READY_POLL * (5 if time.monotonic() - named_at > 30 else 1)
+            if self._wake.wait(pause):
                 return
             log = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.exists() else ""
+            if (self.url or named_at) and any(text in log[-4096:] for text in LOST_MESSAGES):
+                print("[Tunnel] Cloudflare tunnel expired or revoked.")
+                return
             if self.url:
-                if any(text in log[-4096:] for text in LOST_MESSAGES):
-                    print("[Tunnel] Cloudflare tunnel expired or revoked.")
-                    return
                 continue
             found = PUBLIC_URL.findall(log)
-            if found:
+            if not found:
+                if time.monotonic() > url_deadline:
+                    print("[Tunnel] No public address received.")
+                    return
+                continue
+            if named_at is None:
+                named_at = time.monotonic()
+                print("[Tunnel] Address received. Waiting until Cloudflare serves it...")
+            ready = is_address_ready(found[-1][len("https://"):])
+            waited = time.monotonic() - named_at
+            if self._wake.is_set() or process.poll() is not None:
+                return
+            if ready or (ready is None and waited > UNCHECKABLE_SECONDS):
+                print(f"[Tunnel] Address is {'ready' if ready else 'shown unchecked'} after {waited:.0f} seconds.")
                 self._set_url(found[-1])
-            elif time.monotonic() > url_deadline:
-                print("[Tunnel] No public address received.")
+            elif waited > READY_TIMEOUT:
+                print("[Tunnel] Cloudflare never served the address.")
                 return
 
     def _ensure_exe(self):
