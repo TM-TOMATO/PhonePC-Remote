@@ -1,50 +1,50 @@
-# PhonePC Remote - Android Client (Google Play Store Ready)
+# PhonePC Remote - Android 앱
 
-이 프로젝트는 **PhonePC Remote** 모바일 클라이언트를 구글 플레이 스토어(Google Play Console)에 즉시 출시 가능한 형태로 패키징한 안드로이드 네이티브 앱 프로젝트입니다.
+**PhonePC Remote** 모바일 클라이언트의 안드로이드 네이티브 앱입니다. `web/`의 화면을 앱 안에 넣고 WebView로 보여주며, 카메라 권한, 화면 회전, 진동, 앱 업데이트를 네이티브 코드가 처리합니다.
 
 ---
 
-## 📱 주요 사양 및 플레이스토어 정책 준수
+## 📱 주요 사양
 - **Application ID**: `com.phonepc.remote`
-- **Target SDK**: `API 34 (Android 14)` (구글 플레이 스토어 최신 요구사항 완벽 충족)
-- **Min SDK**: `API 24 (Android 7.0+)` (전 세계 98% 이상 안드로이드 기기 지원)
-- **Version Code**: `1`
-- **Version Name**: `2.2.0`
-- **하드웨어 가속**: `android:hardwareAccelerated="true"` 적용 (초당 30~60프레임 저지연 스트리밍)
-- **권한 명시**:
-  - `INTERNET`, `ACCESS_NETWORK_STATE`: PC와의 WebSocket/HTTP 연결
-  - `CAMERA`: PC 화면의 1초 간편 페어링 QR 코드 스캔
-  - `MODIFY_AUDIO_SETTINGS`, `WAKE_LOCK`: 실시간 무지연 PC 사운드 스트리밍 및 조작 중 화면 꺼짐 방지
+- **Min SDK**: `API 24 (Android 7.0)`
+- **Target SDK**: `API 34 (Android 14)`
+- **버전**: `app/src/main/AndroidManifest.xml`의 `versionCode`, `versionName`
+- **권한**:
+  - `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`: PC와의 WebSocket/HTTP 연결
+  - `CAMERA`: PC 화면의 QR 코드 스캔
+  - `MODIFY_AUDIO_SETTINGS`: PC 사운드 재생
+  - `WAKE_LOCK`: 조작 중 화면 꺼짐 방지
   - `VIBRATE`: 햅틱 터치 피드백
+  - `REQUEST_INSTALL_PACKAGES`: 앱 안에서 새 버전 APK 설치
+
+이 앱은 GitHub Releases의 APK로만 배포합니다. 앱이 APK를 직접 받아 스스로 업데이트하는 방식은 구글 플레이 정책에 맞지 않고 Target SDK도 플레이 스토어의 현재 요구보다 낮으므로, 이 상태로는 스토어에 올릴 수 없습니다.
 
 ---
 
-## 🚀 빌드 및 APK/AAB 생성 방법
+## 🚀 빌드 방법
 
-### 방법 1: Android Studio를 통한 1-클릭 빌드 (권장)
-1. **Android Studio**를 실행하고 `Open` 메뉴를 클릭합니다.
-2. 이 디렉토리(`phone connect/android`)를 선택하여 엽니다.
-3. Gradle Sync가 완료되면 상단 메뉴에서:
-   - **테스트용 APK 생성**: `Build` > `Build Bundle(s) / APK(s)` > `Build APK(s)`
-   - **구글 플레이 스토어 업로드용 AAB 생성**: `Build` > `Generate Signed Bundle / APK...` > `Android App Bundle` 선택 후 서명 키스토어(Keystore)를 지정하여 생성합니다.
-4. 생성된 `.aab` 파일을 [Google Play Console](https://play.google.com/console)의 **프로덕션** 또는 **내부 테스트** 트랙에 업로드하시면 됩니다.
-
-### 방법 2: 명령줄(CLI) Gradle 빌드
-터미널에서 아래 명령을 실행합니다:
-```bash
-cd android
-./gradlew assembleRelease   # Release APK 생성
-./gradlew bundleRelease     # Play Store 배포용 AAB 생성
+지원하는 빌드 방법은 프로젝트 폴더의 `build_apk.ps1` 하나입니다. 어느 폴더에서 실행해도 됩니다.
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_apk.ps1
 ```
-생성 위치:
-- APK: `android/app/build/outputs/apk/release/app-release-unsigned.apk`
-- AAB: `android/app/build/outputs/bundle/release/app-release.aab`
+- `web/`을 `app/src/main/assets/web/`에 복사한 뒤 빌드합니다. `assets/web/`은 자동으로 덮어쓰는 사본이므로 화면은 `web/`에서만 수정하세요.
+- 서명 검증까지 끝난 뒤에만 `PhonePC_Remote_v<버전>.apk`를 프로젝트 폴더와 `web/`에 저장하고 이전 버전의 APK를 지웁니다. 중간에 실패하면 기존 APK는 그대로 남습니다.
+- 버전은 `AndroidManifest.xml`에서만 읽습니다. 배포할 때마다 `versionCode`를 올려야 앱이 업데이트를 설치합니다.
 
----
+**필요한 도구**: Android SDK(`build-tools/34.0.0`, `platforms/android-34`), JDK 17, Python
 
-## 💡 구글 플레이 콘솔 등록 팁
-1. **앱 카테고리**: 도구(Tools) 또는 생산성(Productivity)
-2. **콘텐츠 등급**: 전체 이용가 (PEGI 3, USK 0, ESRB Everyone)
-3. **개인정보처리방침 (Privacy Policy)**:
-   - 카메라 권한: PC 연결용 QR 코드를 스캔하기 위해서만 카메라를 사용하며, 촬영된 영상이나 사진은 기기 외부로 전송되거나 저장되지 않음을 명시하시면 승인이 수월합니다.
-   - 마이크/소리 권한: PC 시스템 사운드를 폰으로 재생하기 위해 오디오 설정을 사용함을 명시하세요.
+| 환경 변수 | 용도 | 지정하지 않으면 |
+|---|---|---|
+| `ANDROID_SDK_ROOT` | Android SDK 폴더 | `C:\Users\user\android-sdk` |
+| `JAVA_HOME` | JDK 폴더 | `C:\Program Files\Java\jdk-17` |
+| `PHONEPC_KEYSTORE` | 서명 키스토어 파일 | `debug.keystore` (경고 표시) |
+| `PHONEPC_KEYSTORE_PASS` | 키스토어 비밀번호 | `PHONEPC_KEYSTORE`를 지정했다면 필수 |
+| `PHONEPC_KEY_ALIAS` | 키 별칭 | 키가 하나뿐이면 생략 가능 |
+
+### 서명 키
+- 저장소의 `debug.keystore`는 비밀번호까지 공개되어 있어, 누구나 이 앱의 업데이트로 설치되는 APK를 만들 수 있습니다. 배포에는 저장소 밖에 보관하는 비공개 키를 쓰는 것이 안전합니다.
+- 다만 다른 키로 서명한 APK는 이미 설치된 앱 위에 설치되지 않습니다. 앱을 지우고 다시 설치하면 저장된 컴퓨터 목록도 사라집니다. 기존 사용자의 업데이트를 유지하려면 `apksigner rotate`로 이전 키와 새 키를 잇는 서명 이력(lineage)을 만들어 두 키로 함께 서명해야 하며, `build_apk.ps1`은 이 과정을 아직 지원하지 않습니다.
+- 키스토어를 찾지 못하면 빌드가 실패합니다. 새 키를 자동으로 만들지 않습니다.
+
+### Android Studio
+`android/` 폴더를 열어 코드를 보거나 고칠 때만 쓰세요. Gradle Wrapper는 포함되어 있지 않고, Gradle 빌드는 `web/`을 복사하지 않습니다. Gradle로 만든 APK는 서명 키가 달라 배포된 앱 위에 설치되지 않습니다.

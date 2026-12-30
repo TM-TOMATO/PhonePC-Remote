@@ -5,7 +5,10 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -25,11 +28,17 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
 
@@ -37,11 +46,16 @@ public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQUEST_CODE = 1002;
     private static final int UNKNOWN_SOURCES_REQUEST_CODE = 1003;
 
+    // Saved PCs live in the localStorage of this file:// origin. Another origin would start out empty.
+    private static final String BUNDLED_WEB_ROOT = "file:///android_asset/web/";
+    private static final int MAX_REDIRECTS = 5;
+
     private WebView mWebView;
     private ValueCallback<Uri[]> mFilePathCallback;
     private Vibrator mVibrator;
     private PermissionRequest mPendingPermissionRequest;
     private File mPendingInstallFile;
+    private final AtomicBoolean mDownloading = new AtomicBoolean(false);
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     @Override
@@ -58,12 +72,13 @@ public class MainActivity extends Activity {
 
         configureWebView();
 
-        // Check & request camera and audio permissions on app startup
+        // Check & request camera permission on app startup
         checkAndRequestPermissions();
 
         // Load bundled web app from assets (with deep link query parameters if launched via camera/QR/intent)
-        String initialUrl = resolveInitialUrl(getIntent());
-        mWebView.loadUrl(initialUrl);
+        boolean restored = savedInstanceState != null
+                || (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        mWebView.loadUrl(resolveInitialUrl(getIntent(), restored));
     }
 
     @Override
@@ -103,94 +118,84 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    private String resolveInitialUrl(Intent intent) {
-        String baseUrl = "file:///android_asset/web/index.html";
+    private LinkRules.DeepLink readDeepLink(Intent intent) {
         if (intent == null || intent.getData() == null) {
+            return null;
+        }
+        try {
+            Uri uri = intent.getData();
+            return LinkRules.parseDeepLink(
+                    uri.getScheme(),
+                    uri.getAuthority(),
+                    uri.getQueryParameter("id"),
+                    uri.getQueryParameter("pin"),
+                    uri.getQueryParameter("host"),
+                    uri.getQueryParameter("proto"));
+        } catch (Exception e) {
+            // Links without "//" have no query parameters to read
+            return null;
+        }
+    }
+
+    private String resolveInitialUrl(Intent intent, boolean restored) {
+        String baseUrl = BUNDLED_WEB_ROOT + "index.html";
+        LinkRules.DeepLink link = readDeepLink(intent);
+        if (link == null) {
             return baseUrl;
         }
 
-        try {
-            Uri uri = intent.getData();
-            String scheme = uri.getScheme();
-            String id = uri.getQueryParameter("id");
-            String pin = uri.getQueryParameter("pin");
-            String host = uri.getQueryParameter("host");
-            String proto = uri.getQueryParameter("proto");
-
-            if ("phonepc".equalsIgnoreCase(scheme)) {
-                if (proto == null || proto.isEmpty()) {
-                    proto = "http";
-                }
-            } else if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
-                if (host == null || host.isEmpty()) {
-                    host = uri.getAuthority();
-                }
-                if (proto == null || proto.isEmpty()) {
-                    proto = scheme;
-                }
-            }
-
-            if (id != null && !id.isEmpty() && pin != null && !pin.isEmpty()) {
-                StringBuilder sb = new StringBuilder(baseUrl);
-                sb.append("?id=").append(Uri.encode(id));
-                sb.append("&pin=").append(Uri.encode(pin));
-                if (host != null && !host.isEmpty()) {
-                    sb.append("&host=").append(Uri.encode(host));
-                }
-                if (proto != null && !proto.isEmpty()) {
-                    sb.append("&proto=").append(Uri.encode(proto));
-                }
-                return sb.toString();
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
+        StringBuilder sb = new StringBuilder(baseUrl);
+        sb.append("?id=").append(Uri.encode(link.id));
+        sb.append("&pin=").append(Uri.encode(link.pin));
+        if (!link.host.isEmpty()) {
+            sb.append("&host=").append(Uri.encode(link.host));
         }
-
-        return baseUrl;
+        sb.append("&proto=").append(Uri.encode(link.proto));
+        if (restored) {
+            // The link may be hours old by now, so the page prefers a saved PC over it
+            sb.append("&restored=1");
+        }
+        return sb.toString();
     }
 
-    private void handleIncomingIntent(Intent intent) {
-        if (intent == null || intent.getData() == null || mWebView == null) {
+    private void handleIncomingIntent(final Intent intent) {
+        LinkRules.DeepLink link = readDeepLink(intent);
+        if (link == null || mWebView == null) {
             return;
         }
 
-        try {
-            Uri uri = intent.getData();
-            String scheme = uri.getScheme();
-            String id = uri.getQueryParameter("id");
-            String pin = uri.getQueryParameter("pin");
-            String host = uri.getQueryParameter("host");
-            String proto = uri.getQueryParameter("proto");
-
-            if ("phonepc".equalsIgnoreCase(scheme)) {
-                if (proto == null || proto.isEmpty()) proto = "http";
-            } else if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
-                if (host == null || host.isEmpty()) host = uri.getAuthority();
-                if (proto == null || proto.isEmpty()) proto = scheme;
+        String js = "typeof window.handleDeepLinkConnect === 'function' && (window.handleDeepLinkConnect("
+                + JSONObject.quote(link.id) + ", "
+                + JSONObject.quote(link.pin) + ", "
+                + JSONObject.quote(link.host) + ", "
+                + JSONObject.quote(link.proto) + "), true)";
+        mWebView.evaluateJavascript(js, result -> {
+            // The page is still loading or its handler failed: open it with the link in the URL.
+            // The return value is ignored, because "no" at the question about a new PC must not ask again.
+            if (!"true".equals(result) && mWebView != null) {
+                mWebView.loadUrl(resolveInitialUrl(intent, false));
             }
+        });
+    }
 
-            if (id != null && !id.isEmpty() && pin != null && !pin.isEmpty()) {
-                final String fId = id.replace("'", "\\'");
-                final String fPin = pin.replace("'", "\\'");
-                final String fHost = (host != null) ? host.replace("'", "\\'") : "";
-                final String fProto = (proto != null) ? proto.replace("'", "\\'") : "http";
-
-                runOnUiThread(() -> {
-                    String js = String.format(
-                        "if (typeof window.handleDeepLinkConnect === 'function') { " +
-                        "  window.handleDeepLinkConnect('%s', '%s', '%s', '%s'); " +
-                        "} else { " +
-                        "  window.location.href = 'file:///android_asset/web/index.html?id=%s&pin=%s&host=%s&proto=%s'; " +
-                        "}",
-                        fId, fPin, fHost, fProto,
-                        fId, fPin, fHost, fProto
-                    );
-                    mWebView.evaluateJavascript(js, null);
-                });
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
+    private void runJs(String js) {
+        if (mWebView != null) {
+            mWebView.evaluateJavascript(js, null);
         }
+    }
+
+    private void toast(final String message) {
+        runOnUiThread(() -> Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show());
+    }
+
+    private void openExternal(final String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception e) {
+                Toast.makeText(MainActivity.this, "링크를 열 수 없습니다.", Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     private void checkAndRequestPermissions() {
@@ -198,9 +203,6 @@ public class MainActivity extends Activity {
             java.util.List<String> needed = new java.util.ArrayList<>();
             if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 needed.add(Manifest.permission.CAMERA);
-            }
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.RECORD_AUDIO);
             }
             if (!needed.isEmpty()) {
                 requestPermissions(needed.toArray(new String[0]), PERMISSION_REQUEST_CODE);
@@ -219,10 +221,11 @@ public class MainActivity extends Activity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
-        settings.setAllowFileAccess(true);
+        // file:///android_asset still loads without these
+        settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
-        settings.setAllowFileAccessFromFileURLs(true);
-        settings.setAllowUniversalAccessFromFileURLs(true);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMediaPlaybackRequiresUserGesture(false);
 
         // Zoom settings
@@ -240,43 +243,36 @@ public class MainActivity extends Activity {
         // Add native JavaScript bridge
         mWebView.addJavascriptInterface(new WebAppInterface(), "AndroidBridge");
 
-        // Download listener for handling direct APK links or browser downloads
+        // Only the bundled page may run in here, because every page in this WebView can call AndroidBridge
         mWebView.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
-                if (url.endsWith(".apk") || (mimetype != null && mimetype.contains("android.package-archive")) || url.contains("/download/apk")) {
-                    downloadAndInstallApk(url);
-                } else {
-                    try {
-                        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                        startActivity(i);
-                    } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "다운로드 링크 열기 실패", Toast.LENGTH_SHORT).show();
-                    }
-                }
+                openExternal(url);
             }
         });
 
         mWebView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url.endsWith(".apk") || url.contains("/download/apk")) {
-                    downloadAndInstallApk(url);
-                    return true;
+                if (url.startsWith(BUNDLED_WEB_ROOT)) {
+                    return false;
                 }
-                if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("file://")) {
-                    view.loadUrl(url);
-                    return true;
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    openExternal(url);
                 }
-                return false;
+                return true;
             }
         });
 
         mWebView.setWebChromeClient(new WebChromeClient() {
-            // Handle WebRTC Camera & Audio permission request from webview
+            // Handle WebRTC camera permission request from webview
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
+                    if (!isCameraRequestFromBundledPage(request)) {
+                        request.deny();
+                        return;
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                             mPendingPermissionRequest = request;
@@ -284,7 +280,7 @@ public class MainActivity extends Activity {
                             return;
                         }
                     }
-                    request.grant(request.getResources());
+                    request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                 });
             }
 
@@ -316,6 +312,13 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean isCameraRequestFromBundledPage(PermissionRequest request) {
+        String pageUrl = (mWebView != null) ? mWebView.getUrl() : null;
+        return pageUrl != null && pageUrl.startsWith(BUNDLED_WEB_ROOT)
+                && "file".equals(request.getOrigin().getScheme())
+                && Arrays.asList(request.getResources()).contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -324,9 +327,13 @@ public class MainActivity extends Activity {
             mFilePathCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
             mFilePathCallback = null;
         } else if (requestCode == UNKNOWN_SOURCES_REQUEST_CODE) {
-            if (mPendingInstallFile != null && mPendingInstallFile.exists()) {
-                promptInstallApk(mPendingInstallFile);
-                mPendingInstallFile = null;
+            File apkFile = mPendingInstallFile;
+            mPendingInstallFile = null;
+            if (apkFile == null || !apkFile.exists()) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && getPackageManager().canRequestPackageInstalls()) {
+                promptInstallApk(apkFile);
+            } else {
+                toast("'이 출처의 앱 허용'이 꺼져 있어 설치하지 못했습니다. 업데이트를 다시 눌러주세요.");
             }
         }
     }
@@ -335,17 +342,13 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == PERMISSION_REQUEST_CODE) {
-            boolean cameraGranted = false;
-            for (int i = 0; i < permissions.length; i++) {
-                if (Manifest.permission.CAMERA.equals(permissions[i]) && grantResults[i] == PackageManager.PERMISSION_GRANTED) {
-                    cameraGranted = true;
-                    break;
-                }
-            }
+            // A cancelled or overlapping request arrives with empty arrays, so ask the system instead
+            boolean cameraGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                    || checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
 
             if (mPendingPermissionRequest != null) {
                 if (cameraGranted) {
-                    mPendingPermissionRequest.grant(mPendingPermissionRequest.getResources());
+                    mPendingPermissionRequest.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                 } else {
                     mPendingPermissionRequest.deny();
                 }
@@ -353,95 +356,154 @@ public class MainActivity extends Activity {
             }
 
             if (cameraGranted) {
-                mWebView.evaluateJavascript("if (window.onCameraPermissionGranted) { window.onCameraPermissionGranted(); }", null);
+                runJs("if (window.onCameraPermissionGranted) { window.onCameraPermissionGranted(); }");
+            } else {
+                runJs("if (window.onCameraPermissionDenied) { window.onCameraPermissionDenied(); }");
             }
         }
     }
 
     @Override
     public void onBackPressed() {
-        if (mWebView.canGoBack()) {
-            mWebView.goBack();
-        } else {
+        if (mWebView == null) {
             super.onBackPressed();
+            return;
         }
+        mWebView.evaluateJavascript("typeof window.handleNativeBack === 'function' && window.handleNativeBack() === true", result -> {
+            if (!"true".equals(result) && mWebView != null) {
+                super.onBackPressed();
+            }
+        });
     }
 
     /**
-     * Download an APK from URL and trigger system installation
+     * Download an APK from this project's GitHub releases and trigger system installation
      */
     public void downloadAndInstallApk(final String downloadUrl) {
-        if (downloadUrl == null || downloadUrl.trim().isEmpty()) {
-            Toast.makeText(this, "다운로드할 URL이 올바르지 않습니다.", Toast.LENGTH_SHORT).show();
+        if (!LinkRules.isProjectUrl(downloadUrl)) {
+            toast("공식 배포 주소(GitHub)가 아니어서 다운로드하지 않습니다.");
+            return;
+        }
+        if (!downloadUrl.endsWith(".apk")) {
+            openExternal(downloadUrl);
+            return;
+        }
+        if (!mDownloading.compareAndSet(false, true)) {
+            toast("이미 다운로드 중입니다. 잠시만 기다려주세요.");
             return;
         }
 
-        runOnUiThread(() -> Toast.makeText(this, "📥 최신 앱 다운로드 중... 잠시만 기다려주세요.", Toast.LENGTH_LONG).show());
+        toast("📥 최신 앱 다운로드 중... 잠시만 기다려주세요.");
 
         new Thread(() -> {
-            InputStream in = null;
-            FileOutputStream out = null;
             HttpURLConnection conn = null;
+            File partFile = new File(getCacheDir(), "update.apk.part");
+            File apkFile = new File(getCacheDir(), "update.apk");
             try {
-                URL url = new URL(downloadUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(60000);
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestProperty("User-Agent", "PhonePC-Remote-Android");
-                conn.connect();
-
-                int status = conn.getResponseCode();
-                // Handle HTTP redirects (GitHub Releases redirect 302 to CDN)
-                int redirects = 0;
-                while ((status == HttpURLConnection.HTTP_MOVED_TEMP
-                        || status == HttpURLConnection.HTTP_MOVED_PERM
-                        || status == 307
-                        || status == 308) && redirects < 5) {
-                    String redirectUrl = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    url = new URL(redirectUrl);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(60000);
-                    conn.setRequestProperty("User-Agent", "PhonePC-Remote-Android");
-                    conn.connect();
-                    status = conn.getResponseCode();
-                    redirects++;
+                conn = openTrustedConnection(downloadUrl);
+                long expected = conn.getContentLengthLong();
+                long received = 0;
+                try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(partFile)) {
+                    byte[] buffer = new byte[8192];
+                    int len;
+                    while ((len = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, len);
+                        received += len;
+                    }
                 }
-
-                if (status != HttpURLConnection.HTTP_OK) {
-                    throw new Exception("HTTP 응답 코드: " + status);
+                if (expected >= 0 && received != expected) {
+                    throw new IOException("다운로드가 중간에 끊겼습니다.");
                 }
-
-                File cacheDir = getCacheDir();
-                File apkFile = new File(cacheDir, "update.apk");
-                if (apkFile.exists()) {
-                    apkFile.delete();
+                if (!partFile.renameTo(apkFile)) {
+                    throw new IOException("파일을 저장하지 못했습니다.");
                 }
-
-                in = conn.getInputStream();
-                out = new FileOutputStream(apkFile);
-                byte[] buffer = new byte[8192];
-                int len;
-                while ((len = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, len);
-                }
-                out.flush();
+                verifyUpdateApk(apkFile);
 
                 runOnUiThread(() -> {
                     Toast.makeText(MainActivity.this, "✅ 다운로드 완료! 설치 화면을 엽니다.", Toast.LENGTH_SHORT).show();
                     promptInstallApk(apkFile);
                 });
-
             } catch (final Exception e) {
-                runOnUiThread(() -> Toast.makeText(MainActivity.this, "다운로드 실패: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                partFile.delete();
+                apkFile.delete();
+                toast("업데이트 중단: " + e.getMessage());
             } finally {
-                try { if (in != null) in.close(); } catch (Exception ignored) {}
-                try { if (out != null) out.close(); } catch (Exception ignored) {}
                 if (conn != null) conn.disconnect();
+                mDownloading.set(false);
             }
         }).start();
+    }
+
+    private static HttpURLConnection openTrustedConnection(String address) throws IOException {
+        URL url = new URL(address);
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            if (!LinkRules.isTrustedDownloadHop(url)) {
+                throw new IOException("허용되지 않은 주소입니다. (" + url.getHost() + ")");
+            }
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(60000);
+            // Followed by hand below, so that every hop is checked
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "PhonePC-Remote-Android");
+            // Automatic gzip would hide the real Content-Length
+            conn.setRequestProperty("Accept-Encoding", "identity");
+
+            int status = conn.getResponseCode();
+            if (status == HttpURLConnection.HTTP_OK) {
+                return conn;
+            }
+            String location = conn.getHeaderField("Location");
+            conn.disconnect();
+            boolean isRedirect = status == HttpURLConnection.HTTP_MOVED_PERM
+                    || status == HttpURLConnection.HTTP_MOVED_TEMP
+                    || status == HttpURLConnection.HTTP_SEE_OTHER
+                    || status == 307
+                    || status == 308;
+            if (!isRedirect || location == null) {
+                throw new IOException("HTTP 응답 코드: " + status);
+            }
+            url = new URL(url, location);
+        }
+        throw new IOException("주소 이동이 너무 많습니다.");
+    }
+
+    /** Throws unless the file is a newer version of this app, signed by the same developer. */
+    @SuppressWarnings("deprecation")
+    private void verifyUpdateApk(File apkFile) throws Exception {
+        PackageManager pm = getPackageManager();
+        int flags = PackageManager.GET_SIGNATURES;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Android 9 reads the certificates of an APK file only when GET_SIGNATURES is set as well
+            flags |= PackageManager.GET_SIGNING_CERTIFICATES;
+        }
+        PackageInfo update = pm.getPackageArchiveInfo(apkFile.getPath(), flags);
+        PackageInfo installed = pm.getPackageInfo(getPackageName(), flags);
+        if (update == null || !getPackageName().equals(update.packageName) || !isSameSigner(installed, update)) {
+            throw new IOException("신뢰할 수 없는 설치 파일입니다.");
+        }
+        if (update.versionCode <= installed.versionCode) {
+            throw new IOException("이미 최신 버전입니다.");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean isSameSigner(PackageInfo installed, PackageInfo update) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && installed.signingInfo != null && update.signingInfo != null) {
+            Signature[] current = installed.signingInfo.getApkContentsSigners();
+            SigningInfo next = update.signingInfo;
+            // The history includes older keys, so an update with a properly rotated key still passes
+            return next.hasMultipleSigners()
+                    ? isSameSet(current, next.getApkContentsSigners())
+                    : current != null && current.length == 1 && next.getSigningCertificateHistory() != null
+                            && Arrays.asList(next.getSigningCertificateHistory()).contains(current[0]);
+        }
+        return isSameSet(installed.signatures, update.signatures);
+    }
+
+    private static boolean isSameSet(Signature[] a, Signature[] b) {
+        return a != null && b != null && a.length > 0
+                && new HashSet<>(Arrays.asList(a)).equals(new HashSet<>(Arrays.asList(b)));
     }
 
     private void promptInstallApk(File apkFile) {
@@ -480,10 +542,10 @@ public class MainActivity extends Activity {
                     if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                         requestPermissions(new String[]{Manifest.permission.CAMERA}, PERMISSION_REQUEST_CODE);
                     } else {
-                        mWebView.evaluateJavascript("if (window.onCameraPermissionGranted) { window.onCameraPermissionGranted(); }", null);
+                        runJs("if (window.onCameraPermissionGranted) { window.onCameraPermissionGranted(); }");
                     }
                 } else {
-                    mWebView.evaluateJavascript("if (window.onCameraPermissionGranted) { window.onCameraPermissionGranted(); }", null);
+                    runJs("if (window.onCameraPermissionGranted) { window.onCameraPermissionGranted(); }");
                 }
             });
         }
@@ -558,7 +620,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             } catch (Exception e) {
-                return "2.2.0";
+                return "0.0.0";
             }
         }
 
@@ -567,7 +629,7 @@ public class MainActivity extends Activity {
             try {
                 return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
             } catch (Exception e) {
-                return 220;
+                return 0;
             }
         }
 

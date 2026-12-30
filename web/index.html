@@ -6,8 +6,9 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>PhonePC Remote</title>
-  <link rel="stylesheet" href="style.css?v=2.2.3">
+  <link rel="stylesheet" href="style.css?v=2.3.0">
   <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icon.png">
   <!-- Bundled local QR Code Scanner Library (No CDN needed) -->
   <script src="jsQR.js"></script>
 </head>
@@ -73,8 +74,8 @@
           </div>
 
           <div class="form-group">
-            <label for="input-pin">비밀번호 (PIN 4자리)</label>
-            <input type="password" id="input-pin" placeholder="예: 7182" maxlength="4" autocomplete="off" inputmode="numeric">
+            <label for="input-pin">비밀번호 (PIN)</label>
+            <input type="password" id="input-pin" placeholder="예: 7182" maxlength="8" autocomplete="off" inputmode="numeric">
           </div>
 
           <div class="form-check-save">
@@ -105,7 +106,7 @@
             </a>
           </div>
           <div id="auth-app-version" class="auth-version-text">
-            PhonePC Remote v2.2.0
+            PhonePC Remote v2.3.0
           </div>
         </div>
       </div>
@@ -547,7 +548,7 @@
             <div class="settings-section">
               <h4>📱 앱 버전 및 간편 업데이트</h4>
               <div class="settings-row">
-                <span id="app-current-version">버전: v2.2.0</span>
+                <span id="app-current-version">버전: v2.3.0</span>
                 <span id="app-update-badge" class="badge">최신</span>
               </div>
               <button id="btn-check-update" class="btn-settings-action btn-update-action">
@@ -566,6 +567,7 @@
       <div id="update-toast" class="update-toast hidden">
         <span class="update-toast-text">🚀 최신 업데이트가 있습니다!</span>
         <button id="btn-toast-update" class="btn-toast-update">지금 업데이트</button>
+        <button id="btn-toast-close" class="btn-toast-close" title="닫기">✖</button>
       </div>
 
       <!-- Backdrop for closing menu on outside tap -->
@@ -660,8 +662,11 @@
       </div>
     </div>
 
+    <!-- Short Notice (connection problems, no answer needed) -->
+    <div id="app-notice" class="hidden" role="status"></div>
+
   </div>
 
-  <script src="app.js?v=2.2.3"></script>
+  <script src="app.js?v=2.3.0"></script>
 </body>
 </html>

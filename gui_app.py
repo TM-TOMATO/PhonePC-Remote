@@ -5,1113 +5,634 @@ and automatic Cloudflare Internet Tunnel (works across different routers/LTE).
 """
 
 import asyncio
-import ctypes
-import io
+import hashlib
 import json
 import os
-import random
+import queue
 import re
-import socket
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import tempfile
-import urllib.request
-import uuid
 import tkinter as tk
-from tkinter import ttk, messagebox
+import urllib.request
+import webbrowser
+from tkinter import messagebox
 from pathlib import Path
 from PIL import Image, ImageTk
 import qrcode
-from aiohttp import web
+
+from audio_streamer import AudioStreamer
+from confirm_dialog import fill_dialog
+from host_core import (
+    APP_VERSION, PORT, RELEASES_URL, STATIC_DIR,
+    HostConfig, HostEvents, HostServer, TrustedDevices, get_local_lan_ip, reachable_addresses, take_over_port,
+)
 from input_controller import InputController
 from screen_streamer import ScreenStreamer
-from audio_streamer import AudioStreamer
+from tray import TrayIcon, claim_instance, show_running_instance
+from tunnel import Tunnel
 
-# Streamer instances
-streamer = ScreenStreamer(preset="high")
-audio_streamer = AudioStreamer()
+LATEST_RELEASE_API = "https://api.github.com/repos/TM-TOMATO/PhonePC-Remote/releases/latest"
+FONT = "Malgun Gothic"
+TRAY_TITLE = "PhonePC Remote"
+# Copies with the same version and port are one program: starting it again opens its window
+INSTANCE_KEY = f"{APP_VERSION}:{PORT}"
 
-# App directory resolution (supports both python script and compiled .exe)
-if getattr(sys, "frozen", False):
-    EXE_DIR = Path(sys.executable).parent.resolve()
-    MEIPASS_DIR = Path(getattr(sys, "_MEIPASS", EXE_DIR)).resolve()
-    BASE_DIR = EXE_DIR
-    STATIC_DIR = MEIPASS_DIR / "web" if (MEIPASS_DIR / "web").exists() else EXE_DIR / "web"
-    CLOUDFLARED_PATH = MEIPASS_DIR / "cloudflared.exe" if (MEIPASS_DIR / "cloudflared.exe").exists() else EXE_DIR / "cloudflared.exe"
-else:
-    BASE_DIR = Path(__file__).parent.resolve()
-    STATIC_DIR = BASE_DIR / "web"
-    CLOUDFLARED_PATH = BASE_DIR / "cloudflared.exe"
 
-# Input controller
-controller = InputController()
+class GuiEvents(HostEvents):
+    """Passes server events to the window. Tk may only be used from its own thread."""
 
-# -----------------------------------------------------------------------------
-# Trusted Device (Passwordless Unattended Access) System
-# -----------------------------------------------------------------------------
-TRUSTED_DEVICES_FILE = BASE_DIR / "trusted_devices.json"
+    def __init__(self, post):
+        self.post = post  # post(callback) runs callback(app) on the Tk thread
 
-def load_trusted_devices():
-    if TRUSTED_DEVICES_FILE.exists():
+    def clients_changed(self, addresses):
+        self.post(lambda app: app.show_clients(len(addresses)))
+
+    def devices_changed(self, count):
+        self.post(lambda app: app.show_device_count(count))
+
+    def login_locked(self, seconds):
+        self.post(lambda app: app.show_login_lock(seconds))
+
+    async def confirm_device(self, device_name):
+        loop = asyncio.get_running_loop()
+        answer = loop.create_future()
+
+        def on_choice(accepted):
+            loop.call_soon_threadsafe(lambda: answer.done() or answer.set_result(accepted))
+
+        self.post(lambda app: app.open_confirm_popup(device_name, on_choice))
         try:
-            with open(TRUSTED_DEVICES_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
+            return await answer
+        finally:
+            self.post(lambda app: app.close_confirm_popup())
 
-def save_trusted_device(device_id, token, device_name=""):
-    devices = load_trusted_devices()
-    devices[token] = {
-        "device_id": device_id,
-        "device_name": device_name,
-        "created_at": int(time.time()),
-        "created_date": time.strftime("%Y-%m-%d %H:%M:%S")
+
+class ServerThread(threading.Thread):
+    """Runs the web server, and the tunnel once the server accepts connections"""
+
+    def __init__(self, server, tunnel, post):
+        super().__init__(daemon=True)
+        self.server = server
+        self.tunnel = tunnel
+        self.post = post
+        self.loop = asyncio.new_event_loop()
+
+    def run(self):
+        asyncio.set_event_loop(self.loop)
+        error = take_over_port(PORT)
+        if not error:
+            try:
+                self.loop.run_until_complete(self.server.start(PORT))
+            except OSError as e:
+                error = f"{PORT} 포트에서 서버를 시작하지 못했습니다.\n{e}"
+        if error:
+            self.post(lambda app: app.show_server_error(error))
+            return
+        self.tunnel.start()
+        self.loop.run_forever()
+
+    def call(self, coroutine, on_error=None):
+        """Run a coroutine of the server from the Tk thread"""
+        if not self.loop.is_running():
+            coroutine.close()
+            return None
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        if on_error:
+            future.add_done_callback(lambda f: f.exception() and self.post(lambda app: on_error(f.exception())))
+        return future
+
+
+def is_newer_version(remote, local):
+    def parts(version):
+        numbers = [int(n) for n in re.findall(r"\d+", version)][:4]
+        return numbers + [0] * (4 - len(numbers))
+    return parts(remote) > parts(local)
+
+
+def fetch_latest_release():
+    """Return {tag, url, size, sha256, notes} of the newest GitHub release"""
+    request = urllib.request.Request(LATEST_RELEASE_API, headers={"User-Agent": "PhonePC-Remote-PC"})
+    with urllib.request.urlopen(request, timeout=8) as res:
+        data = json.loads(res.read().decode("utf-8"))
+    setup = next((a for a in data.get("assets", []) if a.get("name", "").endswith("_Setup.exe")), {})
+    digest = setup.get("digest") or ""
+    return {
+        "tag": str(data.get("tag_name", "")).lstrip("v"),
+        "url": setup.get("browser_download_url", ""),
+        "size": setup.get("size", 0),
+        "sha256": digest[len("sha256:"):] if digest.startswith("sha256:") else "",
+        "notes": data.get("body") or "",
     }
-    try:
-        with open(TRUSTED_DEVICES_FILE, "w", encoding="utf-8") as f:
-            json.dump(devices, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Error saving trusted device: {e}")
-
-def verify_trusted_token(token):
-    if not token:
-        return False
-    devices = load_trusted_devices()
-    return token in devices
-
-def clear_trusted_devices():
-    try:
-        if TRUSTED_DEVICES_FILE.exists():
-            TRUSTED_DEVICES_FILE.unlink()
-    except Exception:
-        pass
-
-def _show_native_confirm_box(device_name):
-    title = "PhonePC Remote - 본인 확인 (기기 등록)"
-    message = (
-        f"📱 스마트폰 [{device_name}]에서 이 PC를 '저장된 컴퓨터'로 등록하여,\n"
-        f"앞으로 비밀번호나 QR 코드 없이 즉시 원격 제어할 수 있도록 요청했습니다.\n\n"
-        f"본인이 직접 요청하신 것이 맞습니까?\n\n"
-        f"• [예]를 누르면 등록되어 다음부터 원클릭으로 바로 연결됩니다.\n"
-        f"• [아니오]를 누르면 등록 요청이 취소됩니다."
-    )
-    # MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL
-    flags = 0x00000004 | 0x00000020 | 0x00040000 | 0x00010000 | 0x00001000
-    res = ctypes.windll.user32.MessageBoxW(0, message, title, flags)
-    return res == 6  # IDYES == 6
-
-async def show_pc_confirm_dialog(device_name):
-    # 1. Try dedicated standalone Tkinter confirmation dialog subprocess (when running as python script)
-    dialog_script = BASE_DIR / "confirm_dialog.py"
-    if not getattr(sys, "frozen", False) and dialog_script.exists():
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(dialog_script),
-                str(device_name)
-            )
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=65.0)
-                return proc.returncode == 0
-            except asyncio.TimeoutError:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                return False
-        except Exception as e:
-            print(f"[Confirm] Subprocess dialog error, falling back to GUI root: {e}")
-
-    # 2. Try GUI root popup if available
-    global gui_root
-    loop = asyncio.get_running_loop()
-    if gui_root:
-        future = loop.create_future()
-        def _invoke():
-            try:
-                gui_root.show_device_confirm_popup(device_name, future, loop)
-            except Exception as e:
-                print(f"[Confirm] GUI popup error, using fallback: {e}")
-                def _fallback():
-                    res = _show_native_confirm_box(device_name)
-                    loop.call_soon_threadsafe(future.set_result, res)
-                threading.Thread(target=_fallback, daemon=True).start()
-        gui_root.after(0, _invoke)
-        return await future
-    else:
-        return await loop.run_in_executor(None, _show_native_confirm_box, device_name)
-
-HOST_CONFIG_FILE = BASE_DIR / "host_config.json"
-
-def load_or_create_host_config():
-    config = {}
-    if HOST_CONFIG_FILE.exists():
-        try:
-            with open(HOST_CONFIG_FILE, "r", encoding="utf-8") as f:
-                config = json.load(f)
-        except Exception:
-            config = {}
-
-    modified = False
-    raw_id = str(config.get("partner_id", "")).strip().replace(" ", "")
-    if not raw_id.isdigit() or len(raw_id) != 9:
-        config["partner_id"] = str(random.randint(100000000, 999999999))
-        modified = True
-
-    raw_pin = str(config.get("pin", "")).strip()
-    if not raw_pin.isdigit() or len(raw_pin) != 4:
-        config["pin"] = str(random.randint(1000, 9999))
-        modified = True
-
-    if modified:
-        save_host_config(config)
-
-    return config
-
-def save_host_config(config):
-    try:
-        with open(HOST_CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(config, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Error saving host config: {e}")
-
-# Persistent Credentials (TeamViewer style: ID stays consistent, PIN persists or can be refreshed)
-_host_cfg = load_or_create_host_config()
-SESSION_ID_RAW = _host_cfg["partner_id"]
-FORMATTED_ID = f"{SESSION_ID_RAW[0:3]} {SESSION_ID_RAW[3:6]} {SESSION_ID_RAW[6:9]}"
-SESSION_PIN = _host_cfg["pin"]
-
-# URLs
-LOCAL_IP = "127.0.0.1"
-PORT = 8080
-PUBLIC_TUNNEL_URL = ""
-CURRENT_CONNECT_URL = ""
-
-# Status tracking
-is_client_connected = False
-cloudflared_proc = None
-server_runner = None
-gui_root = None
-
-def get_local_lan_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))
-        ip = s.getsockname()[0]
-    except Exception:
-        ip = "127.0.0.1"
-    finally:
-        s.close()
-    return ip
-
-LOCAL_IP = get_local_lan_ip()
-CURRENT_CONNECT_URL = f"http://{LOCAL_IP}:{PORT}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-
-# -----------------------------------------------------------------------------
-# AioHTTP Web & WebSocket Server
-# -----------------------------------------------------------------------------
-APP_VERSION = "2.2.0"
-BUILD_TIME = int(time.time())
-authenticated_clients = set()
-
-async def handle_index(request):
-    return web.FileResponse(
-        STATIC_DIR / "index.html",
-        headers={
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0'
-        }
-    )
-
-async def handle_version(request):
-    return web.json_response({
-        "version": APP_VERSION,
-        "build_time": BUILD_TIME
-    }, headers={
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        'Pragma': 'no-cache',
-        'Expires': '0',
-        'Access-Control-Allow-Origin': '*'
-    })
-
-async def handle_qr_image(request):
-    img = qrcode.make(CURRENT_CONNECT_URL)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return web.Response(body=buf.read(), content_type="image/png")
-
-async def handle_download_apk(request):
-    apk_file = STATIC_DIR / "PhonePC_Remote_v2.2.0.apk"
-    if not apk_file.exists():
-        apk_file = BASE_DIR / "PhonePC_Remote_v2.2.0.apk"
-    if apk_file.exists():
-        return web.FileResponse(apk_file, headers={
-            'Content-Disposition': 'attachment; filename="PhonePC_Remote_v2.2.0.apk"',
-            'Content-Type': 'application/vnd.android.package-archive'
-        })
-    return web.Response(text="APK not found", status=404)
-
-async def handle_download_setup(request):
-    setup_file = STATIC_DIR / "PhonePC_Remote_v2.2.0_Setup.exe"
-    if not setup_file.exists():
-        setup_file = BASE_DIR / "PhonePC_Remote_v2.2.0_Setup.exe"
-    if setup_file.exists():
-        return web.FileResponse(setup_file, headers={
-            'Content-Disposition': 'attachment; filename="PhonePC_Remote_v2.2.0_Setup.exe"',
-            'Content-Type': 'application/octet-stream'
-        })
-    return web.Response(text="Setup installer not found", status=404)
-
-async def handle_download_pc(request):
-    pc_file = STATIC_DIR / "PhonePC_Remote.exe"
-    if not pc_file.exists():
-        pc_file = BASE_DIR / "PhonePC_Remote.exe"
-    if pc_file.exists():
-        return web.FileResponse(pc_file, headers={
-            'Content-Disposition': 'attachment; filename="PhonePC_Remote.exe"',
-            'Content-Type': 'application/octet-stream'
-        })
-    return web.Response(text="PC executable not found", status=404)
 
 
-async def handle_screen_stream(request):
-    """Multipart MJPEG live desktop screen streaming"""
-    response = web.StreamResponse(
-        status=200,
-        reason='OK',
-        headers={
-            'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0',
-            'Access-Control-Allow-Origin': '*'
-        }
-    )
-    await response.prepare(request)
-    try:
-        while True:
-            frame = streamer.get_latest_frame()
-            if frame:
-                try:
-                    await asyncio.wait_for(
-                        response.write(b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n'),
-                        timeout=4.0
-                    )
-                except (asyncio.TimeoutError, ConnectionResetError, Exception):
-                    break
-            await asyncio.sleep(0.033)  # ~30 FPS
-    except Exception:
-        pass
-    return response
+def download_setup(release, on_progress):
+    """Download the installer and check it against size and hash from the GitHub API"""
+    folder = Path(tempfile.gettempdir()) / "PhonePC_Remote_update"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(exist_ok=True)
+    part = folder / "PhonePC_Remote_Setup.exe.part"
+    checksum = hashlib.sha256()
+    done = 0
+    request = urllib.request.Request(release["url"], headers={"User-Agent": "PhonePC-Remote-PC"})
+    with urllib.request.urlopen(request, timeout=60) as res, open(part, "wb") as f:
+        while chunk := res.read(64 * 1024):
+            f.write(chunk)
+            checksum.update(chunk)
+            done += len(chunk)
+            on_progress(done * 100 // release["size"])
+    if done != release["size"] or checksum.hexdigest() != release["sha256"]:
+        part.unlink()
+        raise RuntimeError("다운로드한 파일이 원본과 다릅니다. 다시 시도해 주세요.")
+    installer = part.with_suffix("")
+    os.replace(part, installer)
+    return installer
 
-async def handle_session_info(request):
-    return web.json_response({
-        "id": SESSION_ID_RAW,
-        "formatted_id": FORMATTED_ID,
-        "pin": SESSION_PIN,
-        "url": CURRENT_CONNECT_URL,
-        "is_tunnel": bool(PUBLIC_TUNNEL_URL)
-    })
-
-async def websocket_handler(request):
-    ws = web.WebSocketResponse()
-    await ws.prepare(request)
-    ws._loop = asyncio.get_running_loop()
-    client_ip = request.remote
-    is_authenticated = False
-
-    try:
-        async for msg in ws:
-            if msg.type == web.WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                    msg_type = data.get("type")
-                    payload = data.get("payload", {})
-
-                    if msg_type == "auth":
-                        req_id = str(payload.get("id", "")).replace(" ", "").strip()
-                        req_pin = str(payload.get("pin", "")).strip()
-
-                        if req_id == SESSION_ID_RAW and req_pin == SESSION_PIN:
-                            is_authenticated = True
-                            authenticated_clients.add(client_ip)
-                            audio_streamer.add_subscriber(ws)
-                            await ws.send_json({"type": "auth_success"})
-                            update_gui_status(True, client_ip)
-                        else:
-                            await ws.send_json({
-                                "type": "auth_fail",
-                                "payload": {"message": "ID 또는 비밀번호가 일치하지 않습니다."}
-                            })
-                        continue
-
-                    elif msg_type == "auth_token":
-                        req_token = str(payload.get("token", "")).strip()
-
-                        if verify_trusted_token(req_token):
-                            is_authenticated = True
-                            authenticated_clients.add(client_ip)
-                            audio_streamer.add_subscriber(ws)
-                            print(f"[★] 저장된 기기 토큰 인증 성공! (비번/QR 생략 즉시 연결): {client_ip}")
-                            await ws.send_json({
-                                "type": "auth_success",
-                                "payload": {
-                                    "message": "저장된 컴퓨터 인증 성공!",
-                                    "pc_id": SESSION_ID_RAW,
-                                    "pc_name": socket.gethostname()
-                                }
-                            })
-                            update_gui_status(True, client_ip)
-                        else:
-                            print(f"[!] 저장된 기기 토큰 인증 실패: {client_ip}")
-                            await ws.send_json({
-                                "type": "auth_fail",
-                                "payload": {"message": "저장된 컴퓨터 인증 토큰이 유효하지 않거나 등록이 해제되었습니다."}
-                            })
-                        continue
-
-                    if not is_authenticated:
-                        await ws.send_json({"type": "auth_required"})
-                        continue
-
-                    # Input & Control handlers
-                    if msg_type == "request_save_pc":
-                        dev_id = str(payload.get("device_id", "unknown")).strip()
-                        dev_name = str(payload.get("device_name", "스마트폰 기기")).strip()
-
-                        confirmed = await show_pc_confirm_dialog(dev_name)
-                        if confirmed:
-                            tok = uuid.uuid4().hex
-                            save_trusted_device(dev_id, tok, dev_name)
-                            await ws.send_json({
-                                "type": "save_pc_success",
-                                "payload": {
-                                    "token": tok,
-                                    "pc_id": SESSION_ID_RAW,
-                                    "pc_name": socket.gethostname()
-                                }
-                            })
-                        else:
-                            await ws.send_json({
-                                "type": "save_pc_rejected",
-                                "payload": {"message": "PC 화면에서 등록 승인이 거부되었습니다."}
-                            })
-                        continue
-
-                    # Input handlers
-                    if msg_type == "mouse_move_abs":
-                        rx = float(payload.get("rx", 0))
-                        ry = float(payload.get("ry", 0))
-                        controller.mouse_move_abs(rx, ry)
-                    elif msg_type == "mouse_move":
-                        controller.mouse_move(float(payload.get("dx", 0)), float(payload.get("dy", 0)))
-                    elif msg_type == "mouse_click":
-                        controller.mouse_click(payload.get("button", "left"), payload.get("action", "click"))
-                    elif msg_type == "mouse_scroll":
-                        controller.mouse_scroll(float(payload.get("amount", 0)))
-                    elif msg_type == "key_press":
-                        controller.key_press(payload.get("key", ""), payload.get("modifiers", []))
-                    elif msg_type == "key_down":
-                        controller.key_down(payload.get("key", ""))
-                    elif msg_type == "key_up":
-                        controller.key_up(payload.get("key", ""))
-                    elif msg_type == "release_all_keys":
-                        controller.release_all_keys()
-                    elif msg_type == "audio_enable":
-                        if payload.get("enabled", True):
-                            audio_streamer.add_subscriber(ws)
-                        else:
-                            audio_streamer.remove_subscriber(ws)
-                    elif msg_type == "screen_quality":
-                        preset = payload.get("preset", "high")
-                        streamer.set_preset(preset)
-                    elif msg_type == "text_input":
-                        controller.text_input(payload.get("text", ""))
-                    elif msg_type == "ping":
-                        await ws.send_json({"type": "pong", "time": payload.get("time")})
-                except Exception:
-                    pass
-    finally:
-        authenticated_clients.discard(client_ip)
-        audio_streamer.remove_subscriber(ws)
-        controller.release_all_keys()
-        update_gui_status(len(authenticated_clients) > 0)
-
-    return ws
-
-def free_port(port):
-    try:
-        result = subprocess.run(['netstat', '-ano', '-p', 'TCP'], capture_output=True, text=True, errors='ignore')
-        for line in result.stdout.splitlines():
-            if f':{port}' in line and 'LISTENING' in line:
-                pid = line.strip().split()[-1]
-                subprocess.run(['taskkill', '/F', '/PID', pid], capture_output=True)
-        time.sleep(0.5)
-    except Exception:
-        pass
-
-def run_server_loop():
-    free_port(PORT)
-    # Start screen and audio capture loops
-    streamer.start()
-    audio_streamer.start()
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    app = web.Application()
-    app.router.add_get("/", handle_index)
-    app.router.add_get("/download/apk", handle_download_apk)
-    app.router.add_get("/download/setup", handle_download_setup)
-    app.router.add_get("/download/pc", handle_download_pc)
-    app.router.add_get("/screen_stream", handle_screen_stream)
-    app.router.add_get("/qr.png", handle_qr_image)
-    app.router.add_get("/api/session-info", handle_session_info)
-    app.router.add_get("/api/version", handle_version)
-    app.router.add_get("/ws", websocket_handler)
-    app.router.add_static("/", path=STATIC_DIR, name="static")
-
-    runner = web.AppRunner(app)
-    loop.run_until_complete(runner.setup())
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    loop.run_until_complete(site.start())
-    loop.run_forever()
-
-
-# -----------------------------------------------------------------------------
-# Cloudflare Tunnel Background Worker
-# -----------------------------------------------------------------------------
-def cleanup_cloudflared():
-    try:
-        subprocess.run(['taskkill', '/F', '/IM', 'cloudflared.exe'], capture_output=True)
-        time.sleep(0.3)
-    except Exception:
-        pass
-    try:
-        for f in BASE_DIR.glob("tunnel_*.log"):
-            try: f.unlink()
-            except Exception: pass
-        old_log = BASE_DIR / "tunnel.log"
-        if old_log.exists():
-            try: old_log.unlink()
-            except Exception: pass
-    except Exception:
-        pass
-
-def ensure_cloudflared():
-    if not CLOUDFLARED_PATH.exists():
-        print("[Tunnel] cloudflared.exe not found. Downloading from official Cloudflare...")
-        try:
-            import urllib.request
-            url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-            urllib.request.urlretrieve(url, str(CLOUDFLARED_PATH))
-            print(f"[Tunnel] Download complete: {CLOUDFLARED_PATH}")
-        except Exception as e:
-            print(f"[Tunnel] Failed to auto-download cloudflared: {e}")
-
-def run_tunnel_worker():
-    global PUBLIC_TUNNEL_URL, CURRENT_CONNECT_URL, cloudflared_proc
-    ensure_cloudflared()
-    if not CLOUDFLARED_PATH.exists():
-        print("[Tunnel] cloudflared.exe not available at", CLOUDFLARED_PATH)
-        return
-
-    while True:
-        cleanup_cloudflared()
-
-        unique_id = f"{os.getpid()}_{int(time.time())}"
-        log_path = BASE_DIR / f"tunnel_{unique_id}.log"
-
-        cmd = [str(CLOUDFLARED_PATH), "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--logfile", str(log_path)]
-        startupinfo = None
-        if sys.platform == "win32":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0  # SW_HIDE
-
-        acquired = False
-        try:
-            cloudflared_proc = subprocess.Popen(cmd, startupinfo=startupinfo)
-            print(f"[Tunnel] Started cloudflared PID {cloudflared_proc.pid}, logging to {log_path.name}")
-
-            for _ in range(60):  # up to 30s
-                time.sleep(0.5)
-                if cloudflared_proc.poll() is not None:
-                    print(f"[Tunnel] cloudflared exited early code={cloudflared_proc.returncode}")
-                    break
-                if log_path.exists():
-                    try:
-                        content = log_path.read_text(encoding="utf-8", errors="ignore")
-                        matches = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", content)
-                        if matches:
-                            new_url = matches[-1]
-                            print(f"[Tunnel] Acquired active tunnel URL: {new_url}")
-                            PUBLIC_TUNNEL_URL = new_url
-                            acquired = True
-                            if gui_root and getattr(gui_root, 'current_mode', 'tunnel') == 'tunnel':
-                                CURRENT_CONNECT_URL = f"{PUBLIC_TUNNEL_URL}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-                                gui_root.after(0, on_tunnel_ready)
-                            break
-                    except Exception:
-                        pass
-        except Exception as e:
-            print("[Tunnel] Failed to run cloudflared:", e)
-
-        # Watchdog loop: keep checking health of the tunnel
-        while acquired and cloudflared_proc and cloudflared_proc.poll() is None:
-            time.sleep(6)
-            if log_path.exists():
-                try:
-                    tail = log_path.read_text(encoding="utf-8", errors="ignore")[-4096:]
-                    if "Unauthorized: Tunnel not found" in tail or "Register tunnel error from server side" in tail:
-                        print("[Tunnel] Cloudflare tunnel expired or revoked. Restarting...")
-                        break
-                except Exception:
-                    pass
-
-        print("[Tunnel] Cloudflare tunnel lost or process ended. Reconnecting in 3 seconds...")
-        cleanup_cloudflared()
-        time.sleep(3)
 
 # -----------------------------------------------------------------------------
 # Desktop Native GUI (Tkinter Modern Dark Theme)
 # -----------------------------------------------------------------------------
 class PhonePCApp(tk.Tk):
-    def __init__(self):
+    def __init__(self, start_hidden=False):
         super().__init__()
-        global gui_root
-        gui_root = self
+        self.ui_queue = queue.SimpleQueue()
+        self.heartbeat = time.monotonic()  # last time the window thread handled its queue
+        self.tray = TrayIcon(
+            TRAY_TITLE,
+            on_open=self.request_window,
+            on_quit=lambda: self.post(lambda app: app.quit_app()),
+            key=INSTANCE_KEY,
+        )
+        self.tray_hint_shown = False
+        self.config_data = HostConfig()
+        self.streamer = ScreenStreamer(preset="high")
+        self.audio = AudioStreamer()
+        self.server = HostServer(
+            self.config_data, TrustedDevices(), InputController(),
+            self.streamer, self.audio, GuiEvents(self.post)
+        )
+        self.tunnel = Tunnel(
+            PORT, lambda url: self.post(lambda app: app.show_connection()),
+            enabled=self.config_data.mode == "tunnel"
+        )
+        self.server_thread = ServerThread(self.server, self.tunnel, self.post)
+
+        self.lan_ip = get_local_lan_ip()
+        self.client_count = 0
+        self.server_failed = False
+        self.login_lock_timer = None
+        self.confirm_popup = None
+        self.latest_release = None
+        self.is_downloading_update = False
 
         self.title("PhonePC Remote - PC 원격 제어 호스트")
-        self.geometry("480x760")
         self.resizable(False, False)
         self.configure(bg="#0b0f19")
-        self.current_mode = "tunnel"
-
-        # Try setting taskbar icon
+        self.scale = self.winfo_fpixels("1i") / 96  # display scaling, 1.0 = 100%
         try:
-            icon_img = Image.open(STATIC_DIR / "manifest.json")
-        except Exception:
+            self.icon_image = ImageTk.PhotoImage(Image.open(STATIC_DIR / "icon.png"))
+            self.iconphoto(True, self.icon_image)
+        except (OSError, tk.TclError):
             pass
 
         self.build_ui()
-        self.update_qr_image()
+        self.show_connection()
+        # The X button only hides the window: phones can still connect
+        self.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+        self.tray.start()
+        if start_hidden:
+            self.hide_to_tray(announce=False)
 
-        # Handle window close
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(50, self._run_posted)
+        self.after(10000, self._watch_lan_ip)
+        self.after(3000, lambda: self._find_update(quiet=True))
+        self.server_thread.start()
+
+    # ------------------------------------------------- calls from other threads
+    def post(self, callback):
+        """Run callback(app) on the Tk thread"""
+        self.ui_queue.put(callback)
+
+    def _run_posted(self):
+        # Scheduled first: a message box opened below must not hold back later calls
+        self.after(50, self._run_posted)
+        self.heartbeat = time.monotonic()
+        while True:
+            try:
+                callback = self.ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                callback(self)
+            except Exception as e:
+                print(f"[GUI] {type(e).__name__}: {e}")
+
+    # ------------------------------------------------------------------ layout
+    def px(self, value):
+        return int(value * self.scale)
+
+    def make_button(self, parent, text, command, size=9, bold=False, bg="#334155", fg="#ffffff", padx=8, pady=2):
+        font = (FONT, size, "bold") if bold else (FONT, size)
+        return tk.Button(parent, text=text, font=font, bg=bg, fg=fg, bd=0, padx=padx, pady=pady, command=command, cursor="hand2")
+
+    def build_credential_row(self, card, title, color, copy, renew_text, renew):
+        frame = tk.Frame(card, bg="#161f31", padx=16, pady=10)
+        frame.pack(fill=tk.X)
+        tk.Label(frame, text=title, font=(FONT, 9), fg="#94a3b8", bg="#161f31").pack(anchor=tk.W)
+        row = tk.Frame(frame, bg="#161f31")
+        row.pack(fill=tk.X, pady=2)
+        value = tk.Label(row, font=("Consolas", 18, "bold"), fg=color, bg="#161f31")
+        value.pack(side=tk.LEFT)
+        self.make_button(row, "복사", copy).pack(side=tk.RIGHT)
+        self.make_button(row, renew_text, renew, size=8, bg="#1e293b", fg="#94a3b8", padx=6).pack(side=tk.RIGHT, padx=(0, 4))
+        return value
 
     def build_ui(self):
         # Header Frame
-        header = tk.Frame(self, bg="#111827", height=65)
+        header = tk.Frame(self, bg="#111827")
         header.pack(fill=tk.X, side=tk.TOP)
-        header.pack_propagate(False)
-
-        title_lbl = tk.Label(header, text="🖥️ PhonePC Remote", font=("Malgun Gothic", 15, "bold"), fg="#f8fafc", bg="#111827")
-        title_lbl.pack(side=tk.LEFT, padx=18, pady=12)
-
-        self.status_badge = tk.Label(header, text="● 대기 중", font=("Malgun Gothic", 10, "bold"), fg="#facc15", bg="#1f2937", padx=10, pady=4)
+        tk.Label(header, text="🖥️ PhonePC Remote", font=(FONT, 15, "bold"), fg="#f8fafc", bg="#111827").pack(side=tk.LEFT, padx=18, pady=12)
+        self.status_badge = tk.Label(header, font=(FONT, 10, "bold"), padx=10, pady=4)
         self.status_badge.pack(side=tk.RIGHT, padx=18, pady=12)
+        self.show_clients(0)
 
-        # Main Scrollable / Content
         content = tk.Frame(self, bg="#0b0f19", padx=20, pady=15)
         content.pack(fill=tk.BOTH, expand=True)
+
+        # Bottom Buttons. Packed before the rest, so they stay visible on small screens.
+        btn_box = tk.Frame(content, bg="#0b0f19")
+        btn_box.pack(fill=tk.X, side=tk.BOTTOM, pady=4)
+        self.make_button(btn_box, "🔄 새 비밀번호", self.regen_pin, bg="#1e293b", fg="#e2e8f0", pady=7).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+        self.update_btn = self.make_button(btn_box, "", self.check_update, bold=True, pady=7)
+        self.update_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        self.show_update_button()
+        self.make_button(btn_box, "❌ 종료", self.quit_app, bg="#ef4444", pady=7).pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(4, 0))
+
+        # Saved phones
+        device_box = tk.Frame(content, bg="#0b0f19")
+        device_box.pack(fill=tk.X, side=tk.BOTTOM, pady=(0, 4))
+        self.device_lbl = tk.Label(device_box, font=(FONT, 9), fg="#94a3b8", bg="#0b0f19")
+        self.device_lbl.pack(side=tk.LEFT)
+        self.forget_btn = self.make_button(device_box, "모두 해제", self.forget_devices, size=8, bg="#1e293b", fg="#94a3b8", padx=6)
+        self.forget_btn.pack(side=tk.RIGHT)
+        self.show_device_count(0)
 
         # TeamViewer Credentials Card
         card = tk.Frame(content, bg="#161f31", bd=1, relief=tk.SOLID, highlightbackground="#334155", highlightthickness=1)
         card.pack(fill=tk.X, pady=(0, 10))
-
-        # ID Row
-        id_frame = tk.Frame(card, bg="#161f31", padx=16, pady=10)
-        id_frame.pack(fill=tk.X)
-        tk.Label(id_frame, text="파트너 접속 ID (고정)", font=("Malgun Gothic", 9), fg="#94a3b8", bg="#161f31").pack(anchor=tk.W)
-        id_val_box = tk.Frame(id_frame, bg="#161f31")
-        id_val_box.pack(fill=tk.X, pady=2)
-        self.id_lbl = tk.Label(id_val_box, text=FORMATTED_ID, font=("Consolas", 18, "bold"), fg="#38bdf8", bg="#161f31")
-        self.id_lbl.pack(side=tk.LEFT)
-        copy_id_btn = tk.Button(id_val_box, text="복사", font=("Malgun Gothic", 9), bg="#334155", fg="#ffffff", bd=0, padx=8, pady=2, command=self.copy_id, cursor="hand2")
-        copy_id_btn.pack(side=tk.RIGHT)
-        regen_id_btn = tk.Button(id_val_box, text="🔄 ID 변경", font=("Malgun Gothic", 8), bg="#1e293b", fg="#94a3b8", bd=0, padx=6, pady=2, command=self.regen_id, cursor="hand2")
-        regen_id_btn.pack(side=tk.RIGHT, padx=(0, 4))
-
-        # Divider
+        self.id_lbl = self.build_credential_row(card, "파트너 접속 ID (고정)", "#38bdf8", self.copy_id, "🔄 ID 변경", self.regen_id)
         tk.Frame(card, bg="#334155", height=1).pack(fill=tk.X)
-
-        # PIN Row
-        pin_frame = tk.Frame(card, bg="#161f31", padx=16, pady=10)
-        pin_frame.pack(fill=tk.X)
-        tk.Label(pin_frame, text="접속 비밀번호 (PIN)", font=("Malgun Gothic", 9), fg="#94a3b8", bg="#161f31").pack(anchor=tk.W)
-        pin_val_box = tk.Frame(pin_frame, bg="#161f31")
-        pin_val_box.pack(fill=tk.X, pady=2)
-        self.pin_lbl = tk.Label(pin_val_box, text=SESSION_PIN, font=("Consolas", 18, "bold"), fg="#06b6d4", bg="#161f31")
-        self.pin_lbl.pack(side=tk.LEFT)
-        copy_pin_btn = tk.Button(pin_val_box, text="복사", font=("Malgun Gothic", 9), bg="#334155", fg="#ffffff", bd=0, padx=8, pady=2, command=self.copy_pin, cursor="hand2")
-        copy_pin_btn.pack(side=tk.RIGHT)
-        regen_pin_btn = tk.Button(pin_val_box, text="🔄 새 PIN", font=("Malgun Gothic", 8), bg="#1e293b", fg="#94a3b8", bd=0, padx=6, pady=2, command=self.regen_pin, cursor="hand2")
-        regen_pin_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        self.pin_lbl = self.build_credential_row(card, "접속 비밀번호 (PIN)", "#06b6d4", self.copy_pin, "🔄 새 PIN", self.regen_pin)
 
         # QR Code Display
         qr_box = tk.Frame(content, bg="#161f31", bd=1, relief=tk.SOLID, highlightbackground="#334155", highlightthickness=1, pady=10)
         qr_box.pack(fill=tk.X, pady=(0, 10))
-
         self.qr_label = tk.Label(qr_box, bg="#ffffff", bd=0)
         self.qr_label.pack(pady=4)
-
-        qr_guide = tk.Label(qr_box, text="📷 스마트폰 카메라로 QR 코드를 비추면 즉시 페어링됩니다", font=("Malgun Gothic", 9, "bold"), fg="#cbd5e1", bg="#161f31")
-        qr_guide.pack(pady=2)
+        tk.Label(qr_box, text="📷 스마트폰 카메라로 QR 코드를 비추면 즉시 페어링됩니다", font=(FONT, 9, "bold"), fg="#cbd5e1", bg="#161f31").pack(pady=2)
 
         # Connection Mode Switcher
         mode_box = tk.Frame(content, bg="#0b0f19")
         mode_box.pack(fill=tk.X, pady=(0, 6))
-
-        self.btn_mode_tunnel = tk.Button(
-            mode_box,
-            text="🌍 인터넷 (LTE/외부)",
-            font=("Malgun Gothic", 9, "bold"),
-            bg="#0284c7", fg="#ffffff",
-            bd=0, padx=6, pady=5,
-            command=self.set_mode_tunnel,
-            cursor="hand2"
-        )
+        self.btn_mode_tunnel = self.make_button(mode_box, "🌍 인터넷 (LTE/외부)", self.set_mode_tunnel, padx=6, pady=5)
         self.btn_mode_tunnel.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 2))
-
-        self.btn_tunnel_refresh = tk.Button(
-            mode_box,
-            text="🔄 갱신",
-            font=("Malgun Gothic", 8, "bold"),
-            bg="#0369a1", fg="#ffffff",
-            bd=0, padx=5, pady=5,
-            command=self.refresh_tunnel,
-            cursor="hand2"
-        )
-        self.btn_tunnel_refresh.pack(side=tk.LEFT, padx=(0, 3))
-
-        self.btn_mode_wifi = tk.Button(
-            mode_box,
-            text="📶 Wi-Fi 로컬",
-            font=("Malgun Gothic", 9),
-            bg="#1e293b", fg="#94a3b8",
-            bd=0, padx=6, pady=5,
-            command=self.set_mode_wifi,
-            cursor="hand2"
-        )
+        self.make_button(mode_box, "🔄 갱신", self.refresh_tunnel, size=8, bold=True, bg="#0369a1", padx=5, pady=5).pack(side=tk.LEFT, padx=(0, 3))
+        self.btn_mode_wifi = self.make_button(mode_box, "📶 Wi-Fi 로컬", self.set_mode_wifi, padx=6, pady=5)
         self.btn_mode_wifi.pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(3, 0))
 
         # Connection Mode Banner
-        self.conn_type_box = tk.Frame(content, bg="#1e293b", padx=12, pady=7)
-        self.conn_type_box.pack(fill=tk.X, pady=(0, 4))
-
-        self.conn_type_lbl = tk.Label(
-            self.conn_type_box,
-            text="🌍 인터넷 터널 생성 중 (공유기 무관/LTE 지원)...",
-            font=("Malgun Gothic", 9),
-            fg="#94a3b8",
-            bg="#1e293b",
-            anchor="w",
-            wraplength=420
-        )
+        banner = tk.Frame(content, bg="#1e293b", padx=12, pady=7)
+        banner.pack(fill=tk.X, pady=(0, 4))
+        self.conn_type_lbl = tk.Label(banner, font=(FONT, 9), bg="#1e293b", anchor="w", justify="left", wraplength=self.px(420))
         self.conn_type_lbl.pack(fill=tk.X)
 
         # LAN Direct IP info banner
-        self.lan_info_lbl = tk.Label(
-            content,
-            text=f"💡 동일 Wi-Fi 접속 주소: http://{LOCAL_IP}:{PORT}",
-            font=("Malgun Gothic", 8),
-            fg="#64748b",
-            bg="#0b0f19"
-        )
+        self.lan_info_lbl = tk.Label(content, font=(FONT, 8), fg="#64748b", bg="#0b0f19")
         self.lan_info_lbl.pack(anchor="w", pady=(0, 6))
 
-        # Bottom Buttons
-        btn_box = tk.Frame(content, bg="#0b0f19")
-        btn_box.pack(fill=tk.X, side=tk.BOTTOM, pady=4)
+    def fit_window(self):
+        """Fonts grow with the display scaling, so the size has to come from the content.
+        On a screen that is too low the QR code gives up the missing height."""
+        available = self.winfo_screenheight() - self.px(80)
+        self.show_qr(self.px(190))
+        self.update_idletasks()
+        missing = self.winfo_reqheight() - available
+        if missing > 0:
+            self.show_qr(max(120, self.px(190) - missing))
+            self.update_idletasks()
+        width = max(self.px(480), self.winfo_reqwidth())
+        self.geometry(f"{width}x{min(self.winfo_reqheight(), available)}")
 
-        new_pin_btn = tk.Button(btn_box, text="🔄 새 비밀번호", font=("Malgun Gothic", 9), bg="#1e293b", fg="#e2e8f0", bd=0, padx=8, pady=7, command=self.regen_pin, cursor="hand2")
-        new_pin_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
-
-        self.update_btn = tk.Button(btn_box, text=f"⚡ 버전 v{APP_VERSION} 확인", font=("Malgun Gothic", 9, "bold"), bg="#0284c7", fg="#ffffff", bd=0, padx=8, pady=7, command=self.check_update, cursor="hand2")
-        self.update_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
-
-        exit_btn = tk.Button(btn_box, text="❌ 종료", font=("Malgun Gothic", 9), bg="#ef4444", fg="#ffffff", bd=0, padx=8, pady=7, command=self.on_close, cursor="hand2")
-        exit_btn.pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(4, 0))
-
-        # Background update check state
-        self.latest_release_info = None
-        self.is_downloading_update = False
-        threading.Thread(target=self._background_check_update, daemon=True).start()
-
-    def set_mode_tunnel(self):
-        global CURRENT_CONNECT_URL
-        self.current_mode = "tunnel"
-        self.btn_mode_tunnel.configure(bg="#0284c7", fg="#ffffff", font=("Malgun Gothic", 9, "bold"))
-        self.btn_mode_wifi.configure(bg="#1e293b", fg="#94a3b8", font=("Malgun Gothic", 9))
-        if PUBLIC_TUNNEL_URL:
-            CURRENT_CONNECT_URL = f"{PUBLIC_TUNNEL_URL}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-            self.conn_type_lbl.configure(
-                text=f"🌍 인터넷 터널 활성화 (LTE/외부 어디서나):\n{PUBLIC_TUNNEL_URL}",
-                fg="#38bdf8"
-            )
-        else:
-            CURRENT_CONNECT_URL = f"http://{LOCAL_IP}:{PORT}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-            self.conn_type_lbl.configure(
-                text="🌍 인터넷 터널 생성 중 (잠시만 기다려주세요)...",
-                fg="#facc15"
-            )
-        self.update_qr_image()
-
-    def refresh_tunnel(self):
-        self.set_mode_tunnel()
-        self.conn_type_lbl.configure(
-            text="🌍 인터넷 터널 새 주소 발급 중 (잠시만 기다려주세요)...",
-            fg="#facc15"
-        )
-        cleanup_cloudflared()
-
-    def set_mode_wifi(self):
-        global CURRENT_CONNECT_URL
-        self.current_mode = "wifi"
-        self.btn_mode_wifi.configure(bg="#10b981", fg="#ffffff", font=("Malgun Gothic", 9, "bold"))
-        self.btn_mode_tunnel.configure(bg="#1e293b", fg="#94a3b8", font=("Malgun Gothic", 9))
-        CURRENT_CONNECT_URL = f"http://{LOCAL_IP}:{PORT}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-        self.conn_type_lbl.configure(
-            text=f"📶 동일 Wi-Fi 로컬 연결 (공유기 내 초고속):\nhttp://{LOCAL_IP}:{PORT}",
-            fg="#34d399"
-        )
-        self.update_qr_image()
-
-    def update_qr_image(self):
-        qr = qrcode.QRCode(box_size=6, border=1)
-        qr.add_data(CURRENT_CONNECT_URL)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="#000000", back_color="#ffffff")
-        img = img.resize((190, 190), Image.Resampling.LANCZOS)
-        self.tk_qr_img = ImageTk.PhotoImage(img)
+    def show_qr(self, size):
+        self.tk_qr_img = ImageTk.PhotoImage(self.qr_image.resize((size, size), Image.Resampling.LANCZOS))
         self.qr_label.configure(image=self.tk_qr_img)
 
+    # -------------------------------------------------------------- connection
+    def show_connection(self):
+        """Redraw ID, PIN, QR code and banner from the current state"""
+        lan_url = f"http://{self.lan_ip}:{PORT}"
+        tunnel_mode = self.config_data.mode == "tunnel"
+        base = self.tunnel.url if tunnel_mode and self.tunnel.url else lan_url
+
+        # Saved phones remember both addresses, so they still find this PC when one of them changes
+        addresses = reachable_addresses(self.lan_ip, PORT, self.tunnel.url if tunnel_mode else "")
+        if addresses != self.server.addresses:
+            self.server.addresses = addresses
+            self.server_thread.call(self.server.announce_addresses())
+
+        self.id_lbl.configure(text=self.config_data.formatted_id)
+        self.pin_lbl.configure(text=self.config_data.pin)
+        self.lan_info_lbl.configure(text=f"💡 동일 Wi-Fi 접속 주소: {lan_url}")
+
+        active, idle = {"fg": "#ffffff", "font": (FONT, 9, "bold")}, {"bg": "#1e293b", "fg": "#94a3b8", "font": (FONT, 9)}
+        self.btn_mode_tunnel.configure(**({"bg": "#0284c7", **active} if tunnel_mode else idle))
+        self.btn_mode_wifi.configure(**(idle if tunnel_mode else {"bg": "#10b981", **active}))
+        if self.server_failed:
+            self.conn_type_lbl.configure(text="⚠️ 서버가 실행되지 않아 스마트폰에서 연결할 수 없습니다.", fg="#f87171")
+        elif not tunnel_mode:
+            self.conn_type_lbl.configure(text=f"📶 동일 Wi-Fi 로컬 연결 (인터넷 터널 꺼짐):\n{lan_url}", fg="#34d399")
+        elif self.tunnel.url:
+            self.conn_type_lbl.configure(text=f"🌍 인터넷 터널 활성화 (LTE/외부 어디서나):\n{self.tunnel.url}", fg="#38bdf8")
+        else:
+            self.conn_type_lbl.configure(
+                text="🌍 인터넷 터널 주소를 받는 중입니다. 잠시만 기다려 주세요...\n(그동안 QR 코드는 동일 Wi-Fi 주소로 연결됩니다)", fg="#facc15"
+            )
+
+        qr = qrcode.QRCode(box_size=6, border=1)
+        qr.add_data(self.config_data.connect_url(base))
+        qr.make(fit=True)
+        self.qr_image = qr.make_image(fill_color="#000000", back_color="#ffffff").convert("RGB")
+        self.fit_window()
+
+    def _watch_lan_ip(self):
+        self.after(10000, self._watch_lan_ip)
+        ip = get_local_lan_ip()
+        if ip != self.lan_ip:
+            self.lan_ip = ip
+            self.show_connection()
+
+    def set_mode_tunnel(self):
+        self.config_data.set_mode("tunnel")
+        self.tunnel.enable()
+        self.show_connection()
+
+    def refresh_tunnel(self):
+        self.tunnel.refresh()
+        self.set_mode_tunnel()
+
+    def set_mode_wifi(self):
+        if self.config_data.mode != "wifi" and self.server.has_tunnel_clients():
+            if not messagebox.askyesno(
+                "Wi-Fi 로컬 모드",
+                "인터넷으로 연결된 스마트폰이 있습니다.\nWi-Fi 로컬 모드로 바꾸면 그 연결이 끊어집니다.\n\n계속하시겠습니까?"
+            ):
+                return
+        self.config_data.set_mode("wifi")
+        self.tunnel.disable()
+        self.show_connection()
+
+    # ------------------------------------------------------------------ status
+    def show_clients(self, count):
+        self.client_count = count
+        if self.login_lock_timer:
+            self.after_cancel(self.login_lock_timer)
+            self.login_lock_timer = None
+        if count:
+            text = "● 스마트폰 연결됨" if count == 1 else f"● 스마트폰 {count}대 연결됨"
+            self.status_badge.configure(text=text, fg="#10b981", bg="#064e3b")
+        else:
+            text = "● 대기 중"
+            self.status_badge.configure(text=text, fg="#facc15", bg="#1f2937")
+        self.tray.set_tooltip(f"{TRAY_TITLE} - {text[2:]}")
+
+    def show_login_lock(self, seconds):
+        self.show_clients(self.client_count)
+        self.status_badge.configure(text="● 로그인 반복 실패, 잠시 차단", fg="#fecaca", bg="#7f1d1d")
+        self.login_lock_timer = self.after(seconds * 1000, lambda: self.show_clients(self.client_count))
+
+    def show_server_error(self, message):
+        self.server_failed = True
+        self.status_badge.configure(text="● 서버 시작 실패", fg="#fecaca", bg="#7f1d1d")
+        self.show_connection()
+        messagebox.showerror("서버 시작 실패", message)
+
+    # ------------------------------------------------------------- credentials
     def copy_id(self):
         self.clipboard_clear()
-        self.clipboard_append(SESSION_ID_RAW)
-        messagebox.showinfo("복사 완료", f"파트너 ID [{SESSION_ID_RAW}] 가 클립보드에 복사되었습니다.")
+        self.clipboard_append(self.config_data.partner_id)
+        messagebox.showinfo("복사 완료", f"파트너 ID [{self.config_data.partner_id}] 가 클립보드에 복사되었습니다.")
 
     def copy_pin(self):
         self.clipboard_clear()
-        self.clipboard_append(SESSION_PIN)
-        messagebox.showinfo("복사 완료", f"비밀번호 [{SESSION_PIN}] 가 클립보드에 복사되었습니다.")
+        self.clipboard_append(self.config_data.pin)
+        messagebox.showinfo("복사 완료", f"비밀번호 [{self.config_data.pin}] 가 클립보드에 복사되었습니다.")
 
     def regen_id(self):
-        global SESSION_ID_RAW, FORMATTED_ID, CURRENT_CONNECT_URL
-        if messagebox.askyesno("파트너 ID 변경", "파트너 접속 ID를 새로 생성하시겠습니까?\n\n(참고: ID를 변경해도 이미 '저장된 컴퓨터'로 등록된 스마트폰은 즉시 연결이 유지됩니다.)"):
-            SESSION_ID_RAW = str(random.randint(100000000, 999999999))
-            FORMATTED_ID = f"{SESSION_ID_RAW[0:3]} {SESSION_ID_RAW[3:6]} {SESSION_ID_RAW[6:9]}"
-            _cfg = load_or_create_host_config()
-            _cfg["partner_id"] = SESSION_ID_RAW
-            save_host_config(_cfg)
-            self.id_lbl.configure(text=FORMATTED_ID)
-            if getattr(self, 'current_mode', 'tunnel') == 'wifi' or not PUBLIC_TUNNEL_URL:
-                CURRENT_CONNECT_URL = f"http://{LOCAL_IP}:{PORT}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-            else:
-                CURRENT_CONNECT_URL = f"{PUBLIC_TUNNEL_URL}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-            self.update_qr_image()
-            messagebox.showinfo("ID 변경 완료", f"새 파트너 ID [{FORMATTED_ID}] 가 설정되었습니다.")
+        if messagebox.askyesno(
+            "파트너 ID 변경",
+            "파트너 접속 ID를 새로 생성하시겠습니까?\n지금 연결된 스마트폰은 모두 끊어집니다.\n\n"
+            "(참고: '저장된 컴퓨터'로 등록된 스마트폰은 ID를 변경해도 바로 다시 연결할 수 있습니다.)"
+        ):
+            self.config_data.renew_id()
+            self.server_thread.call(self.server.credentials_changed())
+            self.show_connection()
+            messagebox.showinfo("ID 변경 완료", f"새 파트너 ID [{self.config_data.formatted_id}] 가 설정되었습니다.")
 
     def regen_pin(self):
-        global SESSION_PIN, CURRENT_CONNECT_URL
-        SESSION_PIN = str(random.randint(1000, 9999))
-        _cfg = load_or_create_host_config()
-        _cfg["pin"] = SESSION_PIN
-        save_host_config(_cfg)
-        self.pin_lbl.configure(text=SESSION_PIN)
-        if getattr(self, 'current_mode', 'tunnel') == 'wifi' or not PUBLIC_TUNNEL_URL:
-            CURRENT_CONNECT_URL = f"http://{LOCAL_IP}:{PORT}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
+        self.config_data.renew_pin()
+        self.server_thread.call(self.server.credentials_changed())
+        self.show_connection()
+        messagebox.showinfo(
+            "비밀번호 갱신",
+            f"새 비밀번호 [{self.config_data.pin}] 가 설정되었습니다.\n이전 비밀번호로 연결된 스마트폰은 끊었습니다.\n\n"
+            "(참고: '저장된 컴퓨터'로 등록된 스마트폰은 비밀번호 없이 다시 연결할 수 있습니다. 이것도 막으려면 '모두 해제'를 누르세요.)"
+        )
+
+    # ------------------------------------------------------------ saved phones
+    def show_device_count(self, count):
+        self.device_lbl.configure(text=f"📱 PIN 없이 연결되는 저장된 기기: {count}대")
+        self.forget_btn.configure(state=tk.NORMAL if count else tk.DISABLED)
+
+    def forget_devices(self):
+        if messagebox.askyesno(
+            "저장된 기기 모두 해제",
+            "PIN 없이 연결되도록 등록한 스마트폰을 모두 해제하고, 지금 연결된 스마트폰도 끊습니다.\n"
+            "다시 쓰려면 스마트폰마다 ID와 PIN으로 연결해 새로 등록해야 합니다.\n\n계속하시겠습니까?"
+        ):
+            self.server_thread.call(
+                self.server.forget_all_devices(),
+                lambda e: messagebox.showerror("해제 실패", f"저장된 기기 목록을 지우지 못했습니다.\n{e}")
+            )
+
+    def open_confirm_popup(self, device_name, on_choice):
+        self.close_confirm_popup()
+        popup = self.confirm_popup = tk.Toplevel(self)
+
+        def choose(accepted):
+            on_choice(accepted)
+            popup.destroy()
+
+        fill_dialog(popup, device_name, choose)
+
+    def close_confirm_popup(self):
+        if self.confirm_popup:
+            self.confirm_popup.destroy()
+            self.confirm_popup = None
+
+    # ----------------------------------------------------------------- updates
+    def show_update_button(self):
+        if self.latest_release:
+            self.update_btn.configure(text=f"⚡ v{self.latest_release['tag']} 업데이트 가능!", bg="#e11d48", activebackground="#be123c")
         else:
-            CURRENT_CONNECT_URL = f"{PUBLIC_TUNNEL_URL}/?id={SESSION_ID_RAW}&pin={SESSION_PIN}"
-        self.update_qr_image()
-        messagebox.showinfo("비밀번호 갱신", f"새 비밀번호 [{SESSION_PIN}] 가 설정되었습니다.\n(참고: '저장된 컴퓨터'로 등록된 스마트폰은 비밀번호 변경과 무관하게 즉시 연결됩니다.)")
+            self.update_btn.configure(text=f"⚡ 버전 v{APP_VERSION} 확인", bg="#0284c7")
 
-    def _background_check_update(self):
-        time.sleep(3)
-        try:
-            req = urllib.request.Request(
-                "https://api.github.com/repos/TM-TOMATO/PhonePC-Remote/releases/latest",
-                headers={"User-Agent": "PhonePC-Remote-PC"}
-            )
-            with urllib.request.urlopen(req, timeout=8) as res:
-                data = json.loads(res.read().decode("utf-8"))
-                remote_tag = data.get("tag_name", "").lstrip("v")
-                assets = data.get("assets", [])
-                setup_url = ""
-                for a in assets:
-                    if a.get("name", "").endswith("_Setup.exe"):
-                        setup_url = a.get("browser_download_url")
-                        break
-                if not setup_url:
-                    for a in assets:
-                        if a.get("name", "").endswith(".exe"):
-                            setup_url = a.get("browser_download_url")
-                            break
-                if remote_tag and self._is_newer_version(remote_tag, APP_VERSION):
-                    self.latest_release_info = (remote_tag, setup_url, data.get("body", ""))
-                    self.after(0, self._on_update_detected)
-        except Exception as e:
-            print(f"[Update] Background update check: {e}")
+    def _find_update(self, quiet=False):
+        """Ask GitHub in the background. quiet: only change the button, no message box."""
+        def show(release, error):
+            if release and is_newer_version(release["tag"], APP_VERSION):
+                self.latest_release = release
+            self.show_update_button()
+            if quiet:
+                return
+            if error:
+                messagebox.showinfo("업데이트 확인", f"현재 버전: v{APP_VERSION}\n\n(업데이트 서버 연결 확인 실패: {error})")
+            elif self.latest_release:
+                self.check_update()
+            else:
+                messagebox.showinfo("최신 버전", f"PhonePC Remote v{APP_VERSION}\n\n현재 최신 버전이 실행 중입니다.\n새로운 업데이트가 없습니다.")
 
-    def _is_newer_version(self, remote_ver, local_ver):
-        try:
-            r_parts = [int(x) for x in re.findall(r'\d+', remote_ver)]
-            l_parts = [int(x) for x in re.findall(r'\d+', local_ver)]
-            for r, l in zip(r_parts, l_parts):
-                if r > l:
-                    return True
-                if r < l:
-                    return False
-            return len(r_parts) > len(l_parts)
-        except Exception:
-            return False
+        def work():
+            release = error = None
+            try:
+                release = fetch_latest_release()
+            except Exception as e:
+                error = str(e)
+            self.post(lambda app: show(release, error))
 
-    def _on_update_detected(self):
-        if not self.latest_release_info:
-            return
-        tag, setup_url, _ = self.latest_release_info
-        if hasattr(self, 'update_btn'):
-            self.update_btn.configure(
-                text=f"⚡ v{tag} 업데이트 가능!",
-                bg="#e11d48",
-                activebackground="#be123c"
-            )
+        threading.Thread(target=work, daemon=True).start()
 
     def check_update(self):
         if self.is_downloading_update:
             messagebox.showinfo("다운로드 진행 중", "현재 최신 버전 설치 프로그램을 다운로드하고 있습니다.\n잠시만 기다려주세요.")
             return
-
-        if self.latest_release_info:
-            tag, setup_url, notes = self.latest_release_info
-            note_preview = ("\n\n[주요 변경 사항]\n" + notes[:200] + "...") if notes else ""
-            if messagebox.askyesno(
-                "새 버전 업데이트",
-                f"새로운 버전 (v{tag})이 출시되었습니다!{note_preview}\n\n"
-                f"지금 바로 최신 설치 프로그램을 다운로드하여\n"
-                f"자동으로 업데이트를 진행하시겠습니까?"
-            ):
-                self.start_auto_update_download(setup_url, tag)
+        release = self.latest_release
+        if not release:
+            self.update_btn.configure(text="⏳ 확인 중...")
+            self._find_update()
             return
 
-        # Direct check
-        self.update_btn.configure(text="⏳ 확인 중...")
-        def _check_direct():
-            try:
-                req = urllib.request.Request(
-                    "https://api.github.com/repos/TM-TOMATO/PhonePC-Remote/releases/latest",
-                    headers={"User-Agent": "PhonePC-Remote-PC"}
-                )
-                with urllib.request.urlopen(req, timeout=6) as res:
-                    data = json.loads(res.read().decode("utf-8"))
-                    remote_tag = data.get("tag_name", "").lstrip("v")
-                    assets = data.get("assets", [])
-                    setup_url = ""
-                    for a in assets:
-                        if a.get("name", "").endswith("_Setup.exe"):
-                            setup_url = a.get("browser_download_url")
-                            break
-                    if not setup_url:
-                        for a in assets:
-                            if a.get("name", "").endswith(".exe"):
-                                setup_url = a.get("browser_download_url")
-                                break
-                    if remote_tag and self._is_newer_version(remote_tag, APP_VERSION):
-                        self.latest_release_info = (remote_tag, setup_url, data.get("body", ""))
-                        self.after(0, self.check_update)
-                    else:
-                        def _show_latest():
-                            self.update_btn.configure(text=f"⚡ 버전 v{APP_VERSION} 확인", bg="#0284c7")
-                            messagebox.showinfo(
-                                "최신 버전",
-                                f"PhonePC Remote v{APP_VERSION}\n\n"
-                                f"현재 최신 버전이 실행 중입니다.\n새로운 업데이트가 없습니다."
-                            )
-                        self.after(0, _show_latest)
-            except Exception as e:
-                def _show_err():
-                    self.update_btn.configure(text=f"⚡ 버전 v{APP_VERSION} 확인", bg="#0284c7")
-                    messagebox.showinfo("업데이트 확인", f"현재 버전: v{APP_VERSION}\n\n(업데이트 서버 연결 확인 실패: {e})")
-                self.after(0, _show_err)
+        notes = release["notes"]
+        note_preview = f"\n\n[주요 변경 사항]\n{notes[:200]}" + ("..." if len(notes) > 200 else "") if notes else ""
+        if messagebox.askyesno(
+            "새 버전 업데이트",
+            f"새로운 버전 (v{release['tag']})이 출시되었습니다!{note_preview}\n\n"
+            f"지금 바로 최신 설치 프로그램을 다운로드하여\n"
+            f"자동으로 업데이트를 진행하시겠습니까?"
+        ):
+            self.start_update_download(release)
 
-        threading.Thread(target=_check_direct, daemon=True).start()
-
-    def start_auto_update_download(self, setup_url, tag):
-        if not setup_url:
-            setup_url = f"https://github.com/TM-TOMATO/PhonePC-Remote/releases/download/v{tag}/PhonePC_Remote_v{tag}_Setup.exe"
+    def start_update_download(self, release):
+        if not (release["url"] and release["size"] and release["sha256"]):
+            messagebox.showinfo("직접 다운로드", "설치 파일을 자동으로 확인할 수 없어 다운로드 페이지를 엽니다.")
+            webbrowser.open(RELEASES_URL)
+            return
 
         self.is_downloading_update = True
         self.update_btn.configure(text="📥 다운로드 중...", bg="#d97706")
+        shown = [-1]
 
-        def _do_download():
+        def show_progress(percent):
+            if percent != shown[0]:
+                shown[0] = percent
+                self.post(lambda app: app.update_btn.configure(text=f"📥 다운로드 중 ({percent}%)..."))
+
+        def work():
             try:
-                temp_dir = Path(tempfile.gettempdir())
-                installer_path = temp_dir / f"PhonePC_Remote_v{tag}_Setup.exe"
-
-                req = urllib.request.Request(setup_url, headers={"User-Agent": "PhonePC-Remote-PC"})
-                with urllib.request.urlopen(req, timeout=60) as res:
-                    total_size = int(res.headers.get("Content-Length", 0))
-                    downloaded = 0
-                    block_size = 1024 * 64
-
-                    with open(installer_path, "wb") as f:
-                        while True:
-                            chunk = res.read(block_size)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if total_size > 0:
-                                percent = int(downloaded * 100 / total_size)
-                                self.after(0, lambda p=percent: self.update_btn.configure(text=f"📥 다운로드 중 ({p}%)..."))
-
-                def _launch_installer():
-                    messagebox.showinfo("다운로드 완료", "최신 버전 다운로드가 완료되었습니다.\n업데이트 설치 프로그램을 실행합니다.")
-                    try:
-                        subprocess.Popen([str(installer_path)])
-                    except Exception as ex:
-                        print(f"Failed to launch installer: {ex}")
-                    self.after(600, self.destroy)
-
-                self.after(0, _launch_installer)
+                installer = download_setup(release, show_progress)
+                self.post(lambda app: app.launch_installer(installer))
             except Exception as e:
-                def _fail():
-                    self.is_downloading_update = False
-                    self.update_btn.configure(text=f"⚡ v{tag} 업데이트 가능!", bg="#e11d48")
-                    messagebox.showerror("업데이트 다운로드 실패", f"설치 프로그램 다운로드 중 오류가 발생했습니다:\n{e}\n\n웹 브라우저에서 직접 다운로드해 주세요.")
-                self.after(0, _fail)
+                error = str(e)
+                self.post(lambda app: app.update_failed(error))
 
-        threading.Thread(target=_do_download, daemon=True).start()
-    def show_device_confirm_popup(self, device_name, future, loop):
+        threading.Thread(target=work, daemon=True).start()
+
+    def launch_installer(self, installer):
+        messagebox.showinfo("다운로드 완료", "최신 버전 다운로드가 완료되었습니다.\n업데이트 설치 프로그램을 실행합니다.")
         try:
-            self.deiconify()
-            self.lift()
-            self.attributes('-topmost', True)
-            self.focus_force()
-            self.bell()
-        except Exception:
-            pass
+            # The installer starts the new version, which must not reuse this exe's unpacked files
+            subprocess.Popen([str(installer)], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+        except OSError as e:
+            self.update_failed(str(e))
+            return
+        self.quit_app()
 
-        dialog = tk.Toplevel(self)
-        dialog.title("PhonePC Remote - 본인 확인")
-        dialog.geometry("460x290")
-        dialog.resizable(False, False)
-        dialog.configure(bg="#0b0f19")
-        dialog.attributes('-topmost', True)
+    def update_failed(self, error):
+        self.is_downloading_update = False
+        self.show_update_button()
+        messagebox.showerror("업데이트 실패", f"업데이트 중 오류가 발생했습니다:\n{error}\n\n웹 브라우저에서 직접 다운로드해 주세요.\n{RELEASES_URL}")
 
-        dialog.update_idletasks()
-        try:
-            x = (dialog.winfo_screenwidth() - 460) // 2
-            y = (dialog.winfo_screenheight() - 290) // 2
-            dialog.geometry(f"+{x}+{y}")
-        except Exception:
-            pass
+    # ------------------------------------------------------------ tray and exit
+    def request_window(self):
+        """Called on the tray thread. False when this window does not react any more."""
+        self.post(lambda app: app.show_window())
+        return time.monotonic() - self.heartbeat < 5
 
-        hdr = tk.Frame(dialog, bg="#111827", padx=18, pady=12)
-        hdr.pack(fill=tk.X)
-        tk.Label(hdr, text="📱 본인 확인 (컴퓨터 저장 승인)", font=("Malgun Gothic", 12, "bold"), fg="#38bdf8", bg="#111827").pack(anchor="w")
+    def hide_to_tray(self, announce=True):
+        if self.server_failed:
+            self.quit_app()  # nothing left to keep running: the next start tries the port again
+            return
+        if not self.tray.visible:
+            self.iconify()  # no notification area to come back from
+            return
+        self.withdraw()
+        if announce and not self.tray_hint_shown:
+            self.tray_hint_shown = True
+            self.tray.show_message(
+                "PhonePC Remote가 계속 실행 중입니다",
+                "스마트폰에서 계속 연결할 수 있습니다. 알림 영역(트레이)의 아이콘을 누르면 창이 다시 열리고, "
+                "완전히 끝내려면 [종료]를 누르세요.",
+            )
 
-        body = tk.Frame(dialog, bg="#0b0f19", padx=20, pady=16)
-        body.pack(fill=tk.BOTH, expand=True)
+    def show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+        if self.confirm_popup:
+            self.confirm_popup.lift()
 
-        msg1 = f"스마트폰 [{device_name}]에서\n이 PC를 '저장된 컴퓨터'로 등록 요청했습니다."
-        tk.Label(body, text=msg1, font=("Malgun Gothic", 11, "bold"), fg="#ffffff", bg="#0b0f19", justify="left").pack(anchor="w", pady=(0, 10))
-
-        msg2 = (
-            "승인하시면 다음 접속부터 비밀번호(PIN)나 QR 코드 없이\n"
-            "원클릭으로 즉시 연결하여 원격 제어할 수 있습니다.\n\n"
-            "본인이 직접 요청하신 것이 맞습니까?"
-        )
-        tk.Label(body, text=msg2, font=("Malgun Gothic", 9), fg="#94a3b8", bg="#0b0f19", justify="left").pack(anchor="w")
-
-        resolved = [False]
-        def on_confirm(choice):
-            if not resolved[0]:
-                resolved[0] = True
-                try:
-                    dialog.grab_release()
-                except Exception:
-                    pass
-                try:
-                    dialog.destroy()
-                except Exception:
-                    pass
-                try:
-                    self.attributes('-topmost', False)
-                except Exception:
-                    pass
-                loop.call_soon_threadsafe(future.set_result, choice)
-
-        dialog.protocol("WM_DELETE_WINDOW", lambda: on_confirm(False))
-        dialog.after(60000, lambda: on_confirm(False))
-
-        btn_box = tk.Frame(dialog, bg="#111827", padx=16, pady=12)
-        btn_box.pack(fill=tk.X, side=tk.BOTTOM)
-
-        yes_btn = tk.Button(
-            btn_box, text="✔ 예 (등록 승인)", font=("Malgun Gothic", 10, "bold"),
-            bg="#0284c7", fg="#ffffff", activebackground="#0369a1", activeforeground="#ffffff",
-            bd=0, padx=16, pady=8, cursor="hand2", command=lambda: on_confirm(True)
-        )
-        yes_btn.pack(side=tk.RIGHT, padx=(8, 0))
-
-        no_btn = tk.Button(
-            btn_box, text="✖ 아니오 (거부)", font=("Malgun Gothic", 10),
-            bg="#334155", fg="#e2e8f0", activebackground="#475569", activeforeground="#ffffff",
-            bd=0, padx=14, pady=8, cursor="hand2", command=lambda: on_confirm(False)
-        )
-        no_btn.pack(side=tk.RIGHT)
-
-        try:
-            dialog.transient(self)
-            dialog.grab_set()
-            dialog.attributes('-topmost', True)
-            dialog.lift()
-            dialog.focus_force()
-        except Exception:
-            pass
-
-    def on_close(self):
-        try:
-            streamer.stop()
-        except Exception:
-            pass
-        cleanup_cloudflared()
+    def quit_app(self):
+        self.withdraw()
+        self.tray.stop()
+        self.tunnel.stop()
+        stopping = self.server_thread.call(self.server.stop())
+        if stopping:
+            try:
+                stopping.result(timeout=5)  # releases keys and buttons phones were holding
+            except Exception:
+                pass
+        self.streamer.stop()
+        self.audio.stop()
         self.destroy()
-        sys.exit(0)
 
-def on_tunnel_ready():
-    if gui_root:
-        if getattr(gui_root, 'current_mode', 'tunnel') == 'tunnel':
-            gui_root.set_mode_tunnel()
 
-def update_gui_status(connected, client_ip=""):
-    if gui_root:
-        def update():
-            if connected:
-                gui_root.status_badge.configure(text="● 스마트폰 연결됨", fg="#10b981", bg="#064e3b")
-            else:
-                gui_root.status_badge.configure(text="● 대기 중", fg="#facc15", bg="#1f2937")
-        gui_root.after(0, update)
+def main():
+    if sys.stdout:  # a log file may not be able to store every character
+        sys.stdout.reconfigure(errors="replace")
+    start_hidden = "--tray" in sys.argv  # started with Windows: wait in the notification area
+    if not claim_instance(INSTANCE_KEY):
+        if start_hidden:
+            return
+        # It already runs, usually hidden in the notification area: starting it again only opens
+        # its window. A copy that is still starting has no window yet, so this waits a little.
+        for _ in range(40):
+            if show_running_instance(INSTANCE_KEY):
+                return
+            time.sleep(0.25)
+    PhonePCApp(start_hidden).mainloop()
 
-# -----------------------------------------------------------------------------
-# Main Entry Point
-# -----------------------------------------------------------------------------
+
 if __name__ == "__main__":
-    # Start web server thread
-    server_thread = threading.Thread(target=run_server_loop, daemon=True)
-    server_thread.start()
-
-    # Start Cloudflare tunnel thread
-    tunnel_thread = threading.Thread(target=run_tunnel_worker, daemon=True)
-    tunnel_thread.start()
-
-    # Run native desktop GUI
-    app = PhonePCApp()
-    app.mainloop()
+    main()

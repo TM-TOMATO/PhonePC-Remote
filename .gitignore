@@ -14,14 +14,16 @@ dist/
 build/
 build_apk/
 *.spec
+!PhonePC_Remote.spec
 
 # Logs & temporary session files
 *.log
 tunnel_*.log
-trusted_devices.json
-host_config.json
+trusted_devices.json*
+host_config.json*
 portable_dist/
 *.zip
+*.part
 
 # Node
 node_modules/
@@ -40,3 +42,7 @@ android/.gradle/
 android/app/build/
 android/local.properties
 *.idsig
+
+# Private signing keys (debug.keystore was added before this rule and stays tracked)
+*.keystore
+*.jks

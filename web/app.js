@@ -1,5 +1,5 @@
 /* ==========================================================================
-   PhonePC Remote - Client Controller v2.2.0
+   PhonePC Remote - Client Controller v2.3.0
    Features:
    - Auth (ID/PIN & QR Camera Scanner)
    - Screen Mirroring (MJPEG) & Touchpad (Direct + Trackpad)
@@ -17,39 +17,331 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '2.2.0';
+  const APP_VERSION = '2.3.0';
+  const RELEASES_PAGE = 'https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest';
+  const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.downloadAndInstallApk === 'function');
+
+  // --------------------------------------------------------------------------
+  // Storage Helpers (localStorage throws when the browser blocks site data)
+  // --------------------------------------------------------------------------
+  function storageGet(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+
+  function storageSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (e) {}
+  }
+
+  // --------------------------------------------------------------------------
+  // Connection Target Parsing (shared by URL parameters, QR codes and deep links)
+  // --------------------------------------------------------------------------
+  // Same rules as LinkRules.java in the Android app
+  const HOST_PATTERN = /^[A-Za-z0-9.-]+(:\d{1,5})?$/;
+
+  function cleanProto(proto) {
+    const match = /^(https?):?$/i.exec(String(proto || ''));
+    return match ? `${match[1].toLowerCase()}:` : '';
+  }
+
+  function guessProto(host) {
+    return /\.trycloudflare\.com(:\d+)?$/i.test(host || '') ? 'https:' : 'http:';
+  }
+
+  // Returns null unless every value is valid. host is '' when the source does not name a PC.
+  function makeConnectTarget(id, pin, host, proto) {
+    const target = {
+      id: String(id || '').replace(/\s+/g, ''),
+      pin: String(pin || '').trim(),
+      host: String(host || '').trim(),
+      proto: ''
+    };
+    if (!/^\d{9}$/.test(target.id) || !/^\d{4,8}$/.test(target.pin)) return null;
+    if (target.host) {
+      if (!HOST_PATTERN.test(target.host)) return null;
+      if (proto && !cleanProto(proto)) return null;
+      target.proto = cleanProto(proto) || guessProto(target.host);
+    }
+    return target;
+  }
+
+  // Accepts the connect URL, a phonepc:// link, '?id=..&pin=..' and '123 456 789:1234'
+  function parseConnectText(text) {
+    const raw = String(text || '').trim();
+    const pair = /^(\d{3}\s?\d{3}\s?\d{3})\s*:\s*(\d{4,8})$/.exec(raw);
+    if (pair) return makeConnectTarget(pair[1], pair[2]);
+
+    let url;
+    try {
+      url = new URL(raw, 'http://no-host.invalid/');
+    } catch (e) {
+      return null;
+    }
+    const params = url.searchParams;
+    const isWebUrl = /^https?:\/\//i.test(raw);
+    const paramHost = params.get('host');
+    return makeConnectTarget(
+      params.get('id'),
+      params.get('pin'),
+      paramHost || (isWebUrl ? url.host : ''),
+      params.get('proto') || (isWebUrl && !paramHost ? url.protocol : '')
+    );
+  }
+
+  function isKnownHost(host) {
+    return host === location.host
+      || host === storageGet('phonepc_last_host')
+      || getSavedPcs().some((p) => isHostOfPc(p, host));
+  }
+
+  function confirmTarget(target) {
+    if (!target.host || isKnownHost(target.host)) return true;
+    return confirm(`처음 연결하는 PC 주소입니다.\n\n${target.host}\n\n이 PC에 연결할까요? 직접 스캔했거나 믿을 수 있는 링크일 때만 [확인]을 눌러주세요.`);
+  }
+
+  // --------------------------------------------------------------------------
+  // SHA-256 & HMAC (crypto.subtle does not exist on http:// pages, which is what a PC on the same Wi-Fi serves)
+  // --------------------------------------------------------------------------
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+
+  function sha256(bytes) {
+    const hash = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    ]);
+    const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+    padded.set(bytes);
+    padded[bytes.length] = 0x80;
+    const view = new DataView(padded.buffer);
+    view.setUint32(padded.length - 8, Math.floor(bytes.length / 0x20000000));
+    view.setUint32(padded.length - 4, (bytes.length * 8) >>> 0);
+
+    const w = new Uint32Array(64);
+    const rotate = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let offset = 0; offset < padded.length; offset += 64) {
+      for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+      }
+      let [a, b, c, d, e, f, g, h] = hash;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + ((e & f) ^ (~e & g)) + SHA256_K[i] + w[i]) | 0;
+        const t2 = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      [a, b, c, d, e, f, g, h].forEach((value, i) => { hash[i] += value; });
+    }
+    const result = new Uint8Array(32);
+    hash.forEach((value, i) => new DataView(result.buffer).setUint32(i * 4, value));
+    return result;
+  }
+
+  function hmacSha256(key, message) {
+    const inner = new Uint8Array(64 + message.length);
+    const outer = new Uint8Array(64 + 32);
+    inner.set(key.length > 64 ? sha256(key) : key);
+    outer.set(inner.subarray(0, 64));
+    for (let i = 0; i < 64; i++) {
+      inner[i] ^= 0x36;
+      outer[i] ^= 0x5c;
+    }
+    inner.set(message, 64);
+    outer.set(sha256(inner), 64);
+    return sha256(outer);
+  }
+
+  function toBytes(text) {
+    return new TextEncoder().encode(text);
+  }
+
+  function toHex(bytes) {
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // Login of a saved phone: same calculations as TrustedDevices and login_proof() in host_core.py
+  function makeTokenKey(token) {
+    return sha256(toBytes(token));
+  }
+
+  function getTokenKeyId(key) {
+    const label = toBytes('phonepc-key-id:');
+    const data = new Uint8Array(label.length + key.length);
+    data.set(label);
+    data.set(key, label.length);
+    return toHex(sha256(data)).slice(0, 16);
+  }
+
+  function makeLoginProof(key, role, firstNonce, secondNonce) {
+    return toHex(hmacSha256(key, toBytes(`${role}:${firstNonce}:${secondNonce}`)));
+  }
+
+  // ------------------------------------------------------------------ relay
+  // A saved PC leaves its current addresses on a public relay, encrypted for this phone
+  // (rendezvous.py on the PC, rendezvous-worker/worker.js). Away from the PC's Wi-Fi this is
+  // the only way to learn an internet address that changed since the last connection.
+  function deriveRelayKey(key, purpose) {
+    return hmacSha256(key, toBytes(`phonepc-rendezvous:${purpose}`));
+  }
+
+  function getRelaySlot(key) {
+    return toHex(sha256(toBytes(toHex(deriveRelayKey(key, 'write'))))).slice(0, 32);
+  }
+
+  // Returns the addresses the PC wrote, or null when the text was not made with this phone's key
+  function openRelayAnswer(key, sealed) {
+    try {
+      if (sealed.slice(0, 2) !== '1.') return null;
+      const binary = atob(sealed.slice(2).replace(/-/g, '+').replace(/_/g, '/'));
+      const raw = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      if (raw.length <= 16 + 32) return null;
+      const signed = raw.subarray(0, raw.length - 32);   // nonce, then the encrypted text
+      const tag = raw.subarray(raw.length - 32);
+      const expected = hmacSha256(deriveRelayKey(key, 'mac'), signed);
+      let difference = 0;
+      for (let i = 0; i < 32; i++) difference |= tag[i] ^ expected[i];
+      if (difference) return null;
+
+      const encryptKey = deriveRelayKey(key, 'encrypt');
+      const cipher = signed.subarray(16);
+      const counter = new Uint8Array(20);
+      counter.set(signed.subarray(0, 16));
+      let text = '';
+      for (let start = 0; start < cipher.length; start += 32) {
+        new DataView(counter.buffer).setUint32(16, start / 32);
+        const stream = hmacSha256(encryptKey, counter);
+        for (let i = start; i < Math.min(start + 32, cipher.length); i++) {
+          text += String.fromCharCode(cipher[i] ^ stream[i - start]);
+        }
+      }
+      const addresses = JSON.parse(text);
+      if (!addresses || typeof addresses !== 'object') return null;
+      const clean = (value) => (typeof value === 'string' && HOST_PATTERN.test(value) ? value : '');
+      return { lan: clean(addresses.lan), tunnel: clean(addresses.tunnel) };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Resolves to { lan, tunnel } or null. Never rejects, and never takes longer than RELAY_TIMEOUT_MS.
+  function askRelay(key, isAutomatic) {
+    const slot = getRelaySlot(key);
+    const known = relayAnswers[slot];
+    if (known && Date.now() - known.at < (isAutomatic ? relayReuseMs : RELAY_REUSE_MIN_MS)) return known.promise;
+    if (known && isAutomatic) relayReuseMs = Math.min(relayReuseMs * 2, RELAY_REUSE_MAX_MS);
+
+    const control = typeof AbortController === 'function' ? new AbortController() : null;
+    const options = { cache: 'no-store', referrerPolicy: 'no-referrer' };
+    if (control) options.signal = control.signal;
+    const promise = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        resolve(null);
+        if (control) control.abort();
+      }, RELAY_TIMEOUT_MS);
+      let request;
+      try {
+        request = fetch(`${RELAY_URL}/v1/${slot}`, options);
+      } catch (e) {
+        request = Promise.reject(e);
+      }
+      request
+        .then((res) => (res.ok ? res.text() : ''))
+        .then((sealed) => openRelayAnswer(key, sealed))
+        .catch(() => null)
+        .then((addresses) => {
+          clearTimeout(timer);
+          resolve(addresses);
+        });
+    });
+    relayAnswers[slot] = { at: Date.now(), promise };
+    return promise;
+  }
+
+  function makeNonce() {
+    return toHex(crypto.getRandomValues(new Uint8Array(16)));
+  }
+
+  function formatPartnerId(id) {
+    return id && id.length === 9 ? `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6)}` : (id || '');
+  }
 
   // --------------------------------------------------------------------------
   // State Variables
   // --------------------------------------------------------------------------
   let ws = null;
-  let isAuthenticated = false;
+  let isAuthenticated = false;   // the current socket has answered auth_success
+  let isSessionActive = false;   // logged in, stays true while reconnecting
   let currentId = '';
   let currentPin = '';
-  let serverHost = '';
+  let serverHost = storageGet('phonepc_last_host') || '';
   let serverProtocol = '';
-  try {
-    serverHost = localStorage.getItem('phonepc_last_host') || '';
-    serverProtocol = localStorage.getItem('phonepc_last_proto') || '';
-  } catch (e) {}
+  if (HOST_PATTERN.test(serverHost)) {
+    serverProtocol = cleanProto(storageGet('phonepc_last_proto')) || guessProto(serverHost);
+  } else {
+    serverHost = '';
+  }
+  // Older versions stored the PIN here
+  try { localStorage.removeItem('phonepc_last_pin'); } catch (e) {}
 
   let currentAuthToken = '';
+  let streamToken = '';          // from auth_success, valid as long as this socket
+
+  const CONNECT_TIMEOUT_MS = 8000;
+  const RECONNECT_MIN_MS = 1000;
+  const RECONNECT_MAX_MS = 6000;
+  let connectTimer = null;
+  let connectStartedAt = 0;
+  let reconnectTimer = null;
+  let reconnectDelay = RECONNECT_MIN_MS;
+  let tokenRetryUsed = false;
+  const REFUSAL_GRACE_MS = 3000;
+  const RELAY_URL = 'https://phonepc-rendezvous.limpatchs.workers.dev';
+  const RELAY_TIMEOUT_MS = 4000;
+  const RELAY_REUSE_MIN_MS = 5000;     // a connection the user starts asks again after this time
+  const RELAY_REUSE_START_MS = 10000;  // automatic reconnects ask less and less often
+  const RELAY_REUSE_MAX_MS = 120000;
+  let relayAnswers = {};         // slot -> { at, promise }
+  let relayReuseMs = RELAY_REUSE_START_MS;
+  let isRelayPending = false;    // the relay may still name another address for this attempt
+  let connectAttempt = 0;        // changes whenever the sockets of an attempt stop counting
+  let lastCandidateCloseCode;
+  const MAX_REFUSED_ATTEMPTS = 3;
+  let candidateSockets = [];     // saved PC login: one socket per known address, until one proves to be the PC
+  let candidateCount = 0;        // addresses tried in this attempt
+  let refusedCount = 0;          // of those, how many answered and did not accept this phone
+  let refusedAttempts = 0;       // attempts in a row in which somebody refused
+  let tokenRefusal = '';         // what the last one of them said
+  let isHostProven = false;      // the PC of the current socket proved that it knows the saved token
+  let hostAddresses = null;      // { lan, tunnel } as announced by the PC of this session
+  let sessionRecordToken = '';   // token of the saved PC record this session belongs to
 
   let clickMode = 'left';      // 'left' or 'right'
   let dragMode = false;        // true = drag mode toggle ON
   let isDraggingNow = false;   // true when mouse down is currently active in drag mode
+  let dragButton = 'left';     // button that is down while isDraggingNow
   let isScrollOpen = false;
   let isKbOpen = false;
   let isRadialOpen = false;
 
   // Touchpad tracking & sensitivity
-  let touchStartX = 0;
-  let touchStartY = 0;
   let lastTouchX = 0;
   let lastTouchY = 0;
-  let touchStartTime = 0;
   let lastTapTime = 0;
-  let hasMoved = false;
+  let lastTapX = 0;
+  let lastTapY = 0;
+  let moveRemainderX = 0;
+  let moveRemainderY = 0;
+  // From the first finger down to the last finger up
+  let gesture = createGesture();
   let trackpadSensitivity = 1.0; // 0.4x ~ 2.5x
 
   // Wheel tracking
@@ -88,7 +380,7 @@
   let panStartY = 0;
   let panStartZoomX = 0;
   let panStartZoomY = 0;
-  let lastZoomDoubleTap = 0;
+  let lastZoomTapTime = 0;
 
   // Radial menu rotation state
   let radialAngleOffset = 0; // degrees
@@ -178,12 +470,11 @@
       touchpadHint.style.pointerEvents = 'none';
       setTimeout(() => {
         touchpadHint.style.display = 'none';
-        touchpadHint.classList.add('hidden');
       }, 350);
     }
   }
 
-  let currentQuality = localStorage.getItem('phonepc_screen_quality') || 'high';
+  let currentQuality = storageGet('phonepc_screen_quality') || 'high';
 
   function setQualityPreset(preset, sendToServer = true) {
     currentQuality = preset || 'high';
@@ -275,6 +566,21 @@
   const appUpdateBadge = document.getElementById('app-update-badge');
   const updateToast = document.getElementById('update-toast');
   const btnToastUpdate = document.getElementById('btn-toast-update');
+  const btnToastClose = document.getElementById('btn-toast-close');
+
+  // --------------------------------------------------------------------------
+  // Short Notice (does not block like alert)
+  // --------------------------------------------------------------------------
+  const appNotice = document.getElementById('app-notice');
+  let noticeTimer = null;
+
+  function showNotice(text) {
+    if (!appNotice) return;
+    appNotice.textContent = text;
+    appNotice.classList.remove('hidden');
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => appNotice.classList.add('hidden'), 4000);
+  }
 
   // --------------------------------------------------------------------------
   // Haptic Feedback Helper
@@ -322,45 +628,59 @@
     } catch (e) {}
   }
 
+  function applyControllerOrientation() {
+    if (storageGet('phonepc_orientation') === 'portrait') {
+      lockPortrait();
+    } else {
+      lockLandscape();
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Server Origin & Screen Stream Lifecycle Management
   // --------------------------------------------------------------------------
-  function getBaseOrigin() {
-    if (serverHost) {
-      return `${serverProtocol || 'http:'}//${serverHost}`;
-    }
-    const savedHost = localStorage.getItem('phonepc_last_host');
-    const savedProto = localStorage.getItem('phonepc_last_proto') || 'http:';
-    if (savedHost) {
-      serverHost = savedHost;
-      serverProtocol = savedProto;
-      return `${serverProtocol}//${serverHost}`;
-    }
-    if (location.protocol === 'file:' || !location.host) {
-      return 'http://127.0.0.1:8080';
-    }
-    return '';
+  function getServerAddress() {
+    const isSecure = serverProtocol === 'https:' || location.protocol === 'https:';
+    return { host: serverHost || location.host, proto: isSecure ? 'https:' : 'http:' };
+  }
+
+  function setServer(host, proto) {
+    serverHost = host;
+    serverProtocol = proto;
+    if (inputServerHost) inputServerHost.value = host;
   }
 
   const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const STREAM_RETRY_MIN_MS = 800;
+  const STREAM_RETRY_MAX_MS = 10000;
   let streamRetryTimer = null;
+  let streamRetryDelay = STREAM_RETRY_MIN_MS;
+  let streamStartedAt = 0;
+  let streamMissCount = 0;
+  let isPageHidden = document.visibilityState === 'hidden';
 
-  function startScreenStream() {
-    if (!liveScreenImg || !isScreenMirrorOn || !isAuthenticated) return;
-    const baseOrigin = getBaseOrigin();
-    const newSrc = `${baseOrigin}/screen_stream?t=${Date.now()}`;
-    console.log('[Stream] Starting live screen stream:', newSrc);
+  function canStream() {
+    return !!liveScreenImg && isScreenMirrorOn && isAuthenticated && !isPageHidden && !isSavePcModalOpen();
+  }
+
+  function startScreenStream(delay = 40) {
+    if (!canStream()) return;
+    // Clear with 1x1 transparent gif first to forcibly terminate any prior connection
+    stopScreenStream();
     if (screenViewport) {
       screenViewport.classList.remove('hidden');
     }
     liveScreenImg.style.display = 'block';
-    // Clear with 1x1 transparent gif first to forcibly terminate any prior connection
-    liveScreenImg.src = BLANK_IMAGE;
-    setTimeout(() => {
-      if (isScreenMirrorOn && isAuthenticated) {
-        liveScreenImg.src = newSrc;
-      }
-    }, 40);
+    streamRetryTimer = setTimeout(() => {
+      streamRetryTimer = null;
+      if (!canStream()) return;
+      const { host, proto } = getServerAddress();
+      // Hosts before 2.3.0 send no token
+      const tokenParam = streamToken ? `token=${encodeURIComponent(streamToken)}&` : '';
+      streamStartedAt = Date.now();
+      streamMissCount = 0;
+      liveScreenImg.src = `${proto}//${host}/screen_stream?${tokenParam}t=${streamStartedAt}`;
+    }, delay);
   }
 
   function stopScreenStream() {
@@ -374,27 +694,29 @@
   }
 
   function restartScreenStream() {
-    if (!liveScreenImg || !isScreenMirrorOn || !isAuthenticated) return;
-    console.log('[Stream] Restarting screen stream...');
-    stopScreenStream();
-    setTimeout(() => {
-      if (isScreenMirrorOn && isAuthenticated) {
-        startScreenStream();
-      }
-    }, 100);
+    startScreenStream(140);
   }
 
   if (liveScreenImg) {
-    liveScreenImg.onerror = () => {
-      if (!isAuthenticated || !isScreenMirrorOn) return;
-      console.warn('[Stream] liveScreenImg disconnected or errored. Auto-recovering in 800ms...');
-      if (streamRetryTimer) clearTimeout(streamRetryTimer);
-      streamRetryTimer = setTimeout(() => {
-        if (isAuthenticated && isScreenMirrorOn) {
-          restartScreenStream();
-        }
-      }, 800);
+    liveScreenImg.onload = () => {
+      if (!liveScreenImg.src.startsWith('data:')) streamRetryDelay = STREAM_RETRY_MIN_MS;
     };
+    liveScreenImg.onerror = () => {
+      if (!canStream() || liveScreenImg.src.startsWith('data:')) return;
+      console.warn(`[Stream] Screen stream failed. Retrying in ${streamRetryDelay}ms...`);
+      startScreenStream(streamRetryDelay);
+      streamRetryDelay = Math.min(streamRetryDelay * 2, STREAM_RETRY_MAX_MS);
+    };
+  }
+
+  // Chrome fires no event on the image when a running stream ends, so the host reports it in every pong
+  function checkStreamAlive(pong) {
+    const isMissing = pong.stream === false && canStream() && !streamRetryTimer && pong.time > streamStartedAt + 1500;
+    streamMissCount = isMissing ? streamMissCount + 1 : 0;
+    if (streamMissCount >= 2) {
+      console.warn('[Stream] PC reports no live stream. Restarting...');
+      restartScreenStream();
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -404,6 +726,7 @@
   let lastResumeTimestamp = 0;
 
   function handleAppResume() {
+    isPageHidden = false;
     const now = Date.now();
     // Debounce rapid events
     if (now - lastResumeTimestamp < 350) return;
@@ -413,50 +736,63 @@
 
     requestWakeLock();
 
-    if (!isAuthenticated) return;
+    if (!isSessionActive) return;
 
-    lockLandscape();
+    applyControllerOrientation();
 
-    // 1. Verify WebSocket health
-    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-      console.log('[Lifecycle] WebSocket disconnected during sleep. Reconnecting immediately...');
-      connectWebSocket(currentId, currentPin, currentAuthToken);
-    } else if (ws.readyState === WebSocket.OPEN) {
-      console.log('[Lifecycle] WebSocket OPEN. Sending ping to verify responsiveness...');
-      const pingTime = Date.now();
-      lastPingSentTime = pingTime;
-      sendPayload('ping', { time: pingTime });
-      startPingInterval();
-
-      // If no message was received for > 4s, set watchdog: if still no response in 2s, force reconnect
-      if (Date.now() - lastPongReceivedTime > 4000) {
-        if (resumeWatchdogTimer) clearTimeout(resumeWatchdogTimer);
-        resumeWatchdogTimer = setTimeout(() => {
-          if (isAuthenticated && (!ws || ws.readyState !== WebSocket.OPEN || lastPongReceivedTime < pingTime)) {
-            console.warn('[Lifecycle] Resume ping watchdog timed out! Force reconnecting socket...');
-            try { ws.close(); } catch (e) {}
-            connectWebSocket(currentId, currentPin, currentAuthToken);
-          }
-        }, 2000);
+    if (!isAuthenticated || !ws || ws.readyState !== WebSocket.OPEN) {
+      // A connect attempt that just started is left alone, one from before the sleep is replaced
+      if ((!ws && !candidateSockets.length) || now - connectStartedAt > 2000) {
+        console.log('[Lifecycle] WebSocket disconnected during sleep. Reconnecting immediately...');
+        reconnectDelay = RECONNECT_MIN_MS;
+        connectWebSocket();
       }
+      return; // auth_success restarts the stream
     }
 
-    // 2. Always refresh screen stream when screen is turned back ON!
-    if (isScreenMirrorOn) {
-      restartScreenStream();
+    startPingInterval();
+    const pingTime = sendPing();
+    // Hosts before 2.3.0 answer no pings while the confirmation window is open on the PC
+    if (!isSavePcModalOpen()) {
+      clearTimeout(resumeWatchdogTimer);
+      resumeWatchdogTimer = setTimeout(() => {
+        if (lastPongPingTime < pingTime) {
+          console.warn('[Lifecycle] Resume ping watchdog timed out! Force reconnecting socket...');
+          connectWebSocket();
+        }
+      }, 2000);
     }
+
+    if (isAudioEnabled) sendPayload('audio_enable', { enabled: true });
+
+    // Always refresh screen stream when screen is turned back ON!
+    restartScreenStream();
+  }
+
+  function handleAppHidden() {
+    console.log('[Lifecycle] App visibility changed to hidden (Screen turned OFF or minimized).');
+    isPageHidden = true;
+    lastResumeTimestamp = 0; // the next resume must not be debounced away
+    releaseAllInputs();
+    stopScreenStream();
+    if (isAudioEnabled) sendPayload('audio_enable', { enabled: false });
   }
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       handleAppResume();
     } else {
-      console.log('[Lifecycle] App visibility changed to hidden (Screen turned OFF or minimized).');
+      handleAppHidden();
     }
   });
 
-  window.addEventListener('pageshow', () => handleAppResume());
-  window.addEventListener('focus', () => handleAppResume());
+  ['pageshow', 'focus'].forEach((evt) => {
+    window.addEventListener(evt, () => {
+      // The first tap after using the address bar fires focus too. Restarting the stream then would swallow it.
+      const isResumeNeeded = isPageHidden || !isAuthenticated;
+      if (document.visibilityState === 'visible' && isResumeNeeded) handleAppResume();
+    });
+  });
   window.handleAppResume = handleAppResume;
 
   // --------------------------------------------------------------------------
@@ -516,15 +852,12 @@
     }
 
     if (isAndroid) {
-      const baseOrigin = serverHost ? `${serverProtocol || 'http:'}//${serverHost}` : (location.protocol === 'file:' ? 'http://127.0.0.1:8080' : '');
-      const apkUrl = (baseOrigin || '') + '/download/apk?t=' + Date.now();
-      window.location.href = apkUrl;
+      window.location.href = location.protocol === 'file:' ? RELEASES_PAGE : `/download/apk?t=${Date.now()}`;
       alert('📱 안드로이드 전용 앱(APK) 다운로드가 시작되었습니다.\n\n다운로드 완료 후 상단 알림창에서 파일을 터치하여 설치를 진행해 주세요!');
     } else if (isIOS) {
       alert('📱 아이폰/아이패드 설치 안내:\n\n사파리(Safari) 브라우저 하단의 [공유 버튼(⎋)]을 누른 후, [홈 화면에 추가]를 선택하시면 앱으로 설치됩니다.');
     } else {
-      const baseOrigin = serverHost ? `${serverProtocol || 'http:'}//${serverHost}` : (location.protocol === 'file:' ? 'http://127.0.0.1:8080' : '');
-      window.location.href = (baseOrigin || '') + '/download/apk';
+      window.location.href = location.protocol === 'file:' ? RELEASES_PAGE : '/download/apk';
     }
   }
 
@@ -574,6 +907,9 @@
       audioContext.resume();
     }
 
+    // After a network stall the queued audio arrives at once. Drop it instead of staying behind the picture.
+    if (nextAudioTime - audioContext.currentTime > 0.3) return;
+
     const int16Array = new Int16Array(arrayBuffer);
     const numFrames = Math.floor(int16Array.length / AUDIO_CHANNELS);
     if (numFrames <= 0) return;
@@ -620,56 +956,224 @@
   // --------------------------------------------------------------------------
   // WebSocket Connection & Authentication
   // --------------------------------------------------------------------------
-  function connectWebSocket(id, pin, token = null) {
-    currentId = (id || currentId || '').replace(/\s+/g, '');
-    currentPin = (pin || currentPin || '').trim();
-    if (token !== null) {
-      currentAuthToken = token || '';
-    }
+  function detachSocket(sock) {
+    sock.onopen = sock.onmessage = sock.onclose = null;
+    try { sock.close(); } catch (e) {}
+  }
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      sendAuthPayload();
+  // The previous socket loses its handlers first, so a late close or message cannot touch the new connection
+  function closeSocket() {
+    releaseAllInputs();
+    clearTimeout(connectTimer);
+    clearTimeout(reconnectTimer);
+    clearTimeout(resumeWatchdogTimer);
+    stopPingInterval();
+    closeSavePcModal();
+    isAuthenticated = false;
+    isHostProven = false;
+    streamToken = '';
+    connDot.className = 'dot red';
+    connText.textContent = '연결 끊김';
+    pingText.textContent = '--ms';
+
+    candidateSockets.forEach(detachSocket);
+    candidateSockets = [];
+    connectAttempt += 1;
+    isRelayPending = false;
+    if (!ws) return;
+    const old = ws;
+    ws = null;
+    detachSocket(old);
+  }
+
+  function isTunnelTarget(target) {
+    return target.proto === 'https:' && /\.trycloudflare\.com$/i.test(target.host);
+  }
+
+  // Every address the PC was seen at, `first` first. An https page may only open encrypted sockets.
+  function getPcTargets(pc, first) {
+    const targets = [first];
+    if (pc && pc.tunnel) targets.push({ host: pc.tunnel, proto: 'https:' });
+    if (pc && pc.lan) targets.push({ host: pc.lan, proto: 'http:' });
+    const isSecurePage = location.protocol === 'https:';
+    return targets.filter((target, i) => HOST_PATTERN.test(target.host || '')
+      && !(isSecurePage && target.proto !== 'https:')
+      && targets.findIndex((other) => other.host === target.host) === i);
+  }
+
+  function openSocket(target) {
+    try {
+      const sock = new WebSocket(`${target.proto === 'https:' ? 'wss:' : 'ws:'}//${target.host}/ws`);
+      sock.binaryType = 'arraybuffer';
+      sock.target = target;
+      return sock;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function sendJson(sock, type, payload = {}) {
+    sock.send(JSON.stringify({ type, payload }));
+  }
+
+  // The PC proves first that it knows the token, then this phone does. The token itself is not sent,
+  // so whoever answers at an old address of the PC cannot keep it for later. (Somebody who relays
+  // an unencrypted Wi-Fi connection to the real PC can still use that one session.)
+  // Returns 'proven', 'legacy' (PC program before 2.3.0, token sent through the tunnel), '' (not our PC).
+  function answerTokenLogin(sock, key, nonce, pc, msg) {
+    const payload = msg.payload || {};
+    if (msg.type === 'auth_challenge' && payload.proof === makeLoginProof(key, 'host', nonce, payload.nonce)) {
+      sendJson(sock, 'auth_token_proof', { proof: makeLoginProof(key, 'phone', payload.nonce, nonce) });
+      return 'proven';
+    }
+    // Only for a PC that never used the new login, and only through the tunnel: it is encrypted,
+    // and nobody else can take over its address
+    if (msg.type === 'auth_required' && pc && !pc.proven && isTunnelTarget(sock.target)) {
+      sendJson(sock, 'auth_token', { token: pc.token, device_id: getOrCreateDeviceId() });
+      return 'legacy';
+    }
+    return '';
+  }
+
+  // Asks the PC at target to prove that it knows a saved token, without logging in
+  function checkHostKnowsToken(target, token, onProven) {
+    const sock = openSocket(target);
+    if (!sock) return;
+    const key = makeTokenKey(token);
+    const nonce = makeNonce();
+    const timer = setTimeout(() => detachSocket(sock), CONNECT_TIMEOUT_MS);
+    sock.onopen = () => sendJson(sock, 'auth_token_start', { key_id: getTokenKeyId(key), nonce });
+    sock.onclose = () => clearTimeout(timer);
+    sock.onmessage = (event) => {
+      let payload = {};
+      try { payload = JSON.parse(event.data).payload || {}; } catch (e) {}
+      clearTimeout(timer);
+      detachSocket(sock);
+      if (payload.proof === makeLoginProof(key, 'host', nonce, payload.nonce)) onProven();
+    };
+  }
+
+  // Opens a new socket to the current server and logs in with the current credentials
+  function connectWebSocket() {
+    closeSocket();
+    tokenRefusal = '';
+    candidateCount = refusedCount = 0;
+    connectStartedAt = Date.now();
+    connectTimer = setTimeout(handleConnectionLost, CONNECT_TIMEOUT_MS);
+
+    if (currentAuthToken) {
+      const pc = getSavedPcs().find((p) => p.token === currentAuthToken) || { token: currentAuthToken };
+      const key = makeTokenKey(currentAuthToken);
+      const first = getServerAddress();
+      const tried = getPcTargets(pc, first);
+      tried.forEach((target) => startTokenLogin(openSocket(target), key, pc));
+
+      // Meanwhile the relay is asked where the PC is now
+      const attempt = connectAttempt;
+      isRelayPending = true;
+      lastCandidateCloseCode = undefined;
+      askRelay(key, isSessionActive).then((found) => {
+        if (attempt !== connectAttempt) return;
+        isRelayPending = false;
+        const added = getPcTargets(found, first).filter((target) => !tried.some((other) => other.host === target.host));
+        added.forEach((target) => startTokenLogin(openSocket(target), key, pc));
+        if (!candidateSockets.length) {
+          handleConnectionLost(lastCandidateCloseCode);
+        } else if (added.length) {
+          clearTimeout(connectTimer);
+          connectTimer = setTimeout(handleConnectionLost, CONNECT_TIMEOUT_MS);
+        }
+      });
       return;
     }
 
-    const effectiveProtocol = (serverProtocol === 'https:' || location.protocol === 'https:') ? 'wss:' : 'ws:';
-    const effectiveHost = serverHost || location.host || '127.0.0.1:8080';
-    const wsUrl = `${effectiveProtocol}//${effectiveHost}/ws`;
+    const sock = openSocket(getServerAddress());
+    if (!sock) {
+      handleConnectionLost();
+      return;
+    }
+    bindSocket(sock);
+    sock.onopen = () => {
+      // The login answer gets the same time limit
+      clearTimeout(connectTimer);
+      connectTimer = setTimeout(handleConnectionLost, CONNECT_TIMEOUT_MS);
+      sendJson(sock, 'auth', { id: currentId, pin: currentPin, device_id: getOrCreateDeviceId() });
+    };
+  }
 
-    ws = new WebSocket(wsUrl);
-    ws.binaryType = 'arraybuffer';
+  // One of these runs per address of a saved PC. The first address that proves to be the PC wins.
+  function startTokenLogin(sock, key, pc) {
+    if (!sock) return;
+    const nonce = makeNonce();
+    candidateSockets.push(sock);
+    candidateCount += 1;
 
-    ws.onopen = () => {
-      connDot.className = 'dot green';
-      connText.textContent = '연결됨';
-      startPingInterval();
-      sendAuthPayload();
-      checkAppVersion();
+    const drop = (closeCode) => {
+      detachSocket(sock);
+      candidateSockets = candidateSockets.filter((other) => other !== sock);
+      lastCandidateCloseCode = closeCode;
+      if (!candidateSockets.length && !isRelayPending) handleConnectionLost(closeCode);
     };
 
-    ws.onclose = () => {
-      connDot.className = 'dot red';
-      connText.textContent = '연결 끊김';
-      pingText.textContent = '--ms';
-      stopPingInterval();
-      if (isAuthenticated) {
-        setTimeout(() => connectWebSocket(currentId, currentPin, currentAuthToken), 1500);
-      } else {
-        authError.textContent = `PC에 연결할 수 없습니다 (${effectiveHost}).\n• PC 프로그램이 켜져 있는지 확인하세요.\n• 같은 Wi-Fi인 경우 PC 주소(예: 192.168.0.2:8080)를 입력하세요.\n• PC 화면의 QR 코드를 스캔하면 주소가 자동 입력됩니다.`;
-        authError.classList.remove('hidden');
+    sock.onopen = () => sendJson(sock, 'auth_token_start', { key_id: getTokenKeyId(key), nonce });
+    sock.onclose = (event) => drop(event.code);
+    sock.onmessage = (event) => {
+      let msg = {};
+      try { msg = JSON.parse(event.data) || {}; } catch (e) {}
+      const result = answerTokenLogin(sock, key, nonce, pc, msg);
+      if (result) {
+        candidateSockets = candidateSockets.filter((other) => other !== sock);
+        candidateSockets.forEach(detachSocket);
+        candidateSockets = [];
+        connectAttempt += 1;       // what the relay says now comes too late
+        isRelayPending = false;
+        setServer(sock.target.host, sock.target.proto);
+        bindSocket(sock);
+        isHostProven = result === 'proven';
+        tokenRefusal = '';
+        clearTimeout(connectTimer);
+        connectTimer = setTimeout(handleConnectionLost, CONNECT_TIMEOUT_MS);
+        return;
       }
-    };
 
-    ws.onerror = () => {
-      ws.close();
-    };
-
-    ws.onmessage = (event) => {
-      lastPongReceivedTime = Date.now();
-      if (resumeWatchdogTimer) {
-        clearTimeout(resumeWatchdogTimer);
-        resumeWatchdogTimer = null;
+      if (msg.type === 'auth_fail') {
+        tokenRefusal = (msg.payload && msg.payload.message) || '저장된 컴퓨터 등록이 해제되었습니다.';
+      } else if (msg.type === 'auth_required') {
+        tokenRefusal = 'PC 프로그램이 이전 버전이라 저장된 연결을 사용할 수 없습니다.\n• PC의 PhonePC Remote를 최신 버전으로 업데이트해 주세요.\n• 그 전까지는 QR 코드나 비밀번호(PIN)로 연결할 수 있습니다.';
       }
+      if (msg.type === 'auth_fail' || msg.type === 'auth_required') {
+        refusedCount += 1;
+        // An address that has not even connected by now is not waited for much longer
+        clearTimeout(connectTimer);
+        connectTimer = setTimeout(giveUpSilentCandidates, REFUSAL_GRACE_MS);
+      }
+      drop();
+    };
+  }
+
+  function giveUpSilentCandidates() {
+    const isOpen = (sock) => sock.readyState === WebSocket.OPEN;
+    candidateSockets.filter((sock) => !isOpen(sock)).forEach(detachSocket);
+    candidateSockets = candidateSockets.filter(isOpen);
+    if (candidateSockets.length || isRelayPending) {
+      connectTimer = setTimeout(handleConnectionLost, CONNECT_TIMEOUT_MS);
+    } else {
+      handleConnectionLost();
+    }
+  }
+
+  // Makes sock the socket of this session
+  function bindSocket(sock) {
+    ws = sock;
+
+    // A failed connection fires close too, so there is no separate onerror
+    sock.onclose = (event) => {
+      if (sock === ws) handleConnectionLost(event.code);
+    };
+
+    sock.onmessage = (event) => {
+      if (sock !== ws) return;
+      pingPendingSince = 0;
 
       if (event.data instanceof ArrayBuffer) {
         playAudioChunk(event.data);
@@ -682,59 +1186,129 @@
           handleAuthSuccess(msg.payload || {});
         } else if (msg.type === 'auth_fail') {
           handleAuthFail(msg.payload?.message || '인증에 실패했습니다.');
+        } else if (msg.type === 'auth_required') {
+          handleAuthFail('PC와의 로그인이 만료되었습니다. 다시 연결해 주세요.');
         } else if (msg.type === 'save_pc_success') {
-          handleSavePcSuccess(msg.payload || {});
+          if (pendingSaveSocket === sock) handleSavePcSuccess(msg.payload || {});
         } else if (msg.type === 'save_pc_rejected') {
-          handleSavePcRejected(msg.payload?.message || 'PC에서 등록 승인이 거부되었습니다.');
+          if (pendingSaveSocket === sock) handleSavePcRejected(msg.payload?.message || 'PC에서 등록 승인이 거부되었습니다.');
+        } else if (msg.type === 'stream_ended') {
+          restartScreenStream();
+        } else if (msg.type === 'host_addresses') {
+          handleHostAddresses(msg.payload);
         } else if (msg.type === 'pong') {
-          const latency = Date.now() - msg.time;
-          pingText.textContent = `${latency}ms`;
+          lastPongPingTime = msg.time;
+          pingText.textContent = `${Date.now() - msg.time}ms`;
+          checkStreamAlive(msg);
         }
       } catch (e) {}
     };
   }
 
-  function sendAuthPayload() {
-    if (currentAuthToken) {
-      sendPayload('auth_token', { token: currentAuthToken });
-    } else if (currentId && currentPin) {
-      sendPayload('auth', { id: currentId, pin: currentPin });
+  function handleConnectionLost(closeCode) {
+    if (isSavePcModalOpen()) {
+      showNotice('연결이 끊겨 PC 등록이 취소되었습니다. 다시 시도해 주세요.');
     }
+    const refusal = tokenRefusal;
+    // Somebody else may be using an old address of the PC, so one refusal is not the PC's answer
+    // while another address stayed silent. It is when everybody refused, when the PC itself
+    // ended the session just before (4001), or when it keeps happening.
+    const isEveryoneRefusing = refusedCount >= candidateCount;
+    refusedAttempts = refusal ? refusedAttempts + 1 : 0;
+    tokenRefusal = '';
+    closeSocket();
+
+    if (refusal && (isEveryoneRefusing || tokenRetryUsed || refusedAttempts >= MAX_REFUSED_ATTEMPTS)) {
+      handleAuthFail(refusal);
+      return;
+    }
+
+    if (isSessionActive) {
+      // 4001 = the PC ended this session (new PIN or ID, phone unregistered)
+      if (closeCode === 4001) {
+        if (!currentAuthToken || tokenRetryUsed) {
+          handleAuthFail('PC에서 연결을 종료했습니다.\n• 비밀번호(PIN)나 ID가 바뀌었다면 새 번호로 다시 연결해 주세요.');
+          return;
+        }
+        tokenRetryUsed = true;
+        connectWebSocket();
+        return;
+      }
+      reconnectTimer = setTimeout(connectWebSocket, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 1.7, RECONNECT_MAX_MS);
+      return;
+    }
+
+    if (currentAuthToken) {
+      showAuthError('저장된 PC에 연결하지 못했습니다.\n• PC가 켜져 있고 PhonePC Remote가 실행 중인지 확인하세요.\n• PC 프로그램이 방금 다시 시작되었다면 1분쯤 뒤에 다시 시도해 주세요. 새 주소를 자동으로 찾습니다.\n• 계속 안 되면 PC와 같은 Wi-Fi에 연결하거나, PC 화면의 QR 코드를 한 번 스캔하세요.'
+        + (refusal ? '\n• 응답한 PC는 이 스마트폰의 등록을 찾지 못했습니다. PC에서 등록을 해제했다면 QR 코드로 연결한 뒤 [PC 저장]을 다시 눌러 주세요.' : ''));
+      return;
+    }
+    showAuthError(`PC에 연결할 수 없습니다 (${getServerAddress().host}).\n• PC 프로그램이 켜져 있는지 확인하세요.\n• 같은 Wi-Fi인 경우 PC 주소(예: 192.168.0.2:8080)를 입력하세요.\n• PC 화면의 QR 코드를 스캔하면 주소가 자동 입력됩니다.`);
+  }
+
+  // Single entry point for every login. The credentials given here go to the given host only.
+  function startLogin({ id = '', pin = '', token = '', host = '', proto = '' }) {
+    // Back to the login screen first, or a failed login would leave the user on the old controller
+    if (isSessionActive) endSession();
+    forgetSessionLogin();
+
+    // A token never goes to whatever address was used last
+    if (host || token) setServer(host, proto);
+    currentId = id;
+    currentPin = pin;
+    currentAuthToken = token;
+    reconnectDelay = RECONNECT_MIN_MS;
+    refusedAttempts = 0;
+    tokenRetryUsed = false;
+    inputPartnerId.value = formatPartnerId(id);
+    inputPin.value = pin;
+
+    if (!getServerAddress().host) {
+      closeSocket();
+      showAuthError('PC 주소를 입력하거나, 위의 [📷 PC 화면의 QR 코드 스캔]을 눌러 연결하세요.');
+      return;
+    }
+    authError.classList.add('hidden');
+    connectWebSocket();
+  }
+
+  function showAuthError(text) {
+    authError.textContent = text;
+    authError.classList.remove('hidden');
   }
 
   function handleAuthSuccess(payload = {}) {
+    clearTimeout(connectTimer);
     isAuthenticated = true;
+    isSessionActive = true;
+    tokenRetryUsed = false;
+    refusedAttempts = 0;
+    relayReuseMs = RELAY_REUSE_START_MS;
+    reconnectDelay = RECONNECT_MIN_MS;
+    streamToken = payload.stream_token || '';
+
+    connDot.className = 'dot green';
+    connText.textContent = '연결됨';
     authError.classList.add('hidden');
     authScreen.classList.add('hidden');
     controllerScreen.classList.remove('hidden');
+    startPingInterval();
 
-    lockLandscape();
+    applyControllerOrientation();
 
-    if (liveScreenImg && isScreenMirrorOn) {
-      startScreenStream();
-    }
+    startScreenStream();
     sendPayload('screen_quality', { preset: currentQuality });
+    // Some hosts subscribe every phone to audio, others forget it after a reconnect
+    sendPayload('audio_enable', { enabled: isAudioEnabled && !isPageHidden });
     setTimeout(hideTouchpadHint, 2500);
 
-    // If connected using token, keep saved PC record up to date
-    if (currentAuthToken) {
-      try {
-        let list = getSavedPcs();
-        let idx = list.findIndex((p) => p.token === currentAuthToken);
-        if (idx !== -1) {
-          if (payload.pc_name) list[idx].name = payload.pc_name;
-          if (payload.pc_id) list[idx].id = payload.pc_id;
-          if (serverHost) list[idx].host = serverHost;
-          if (serverProtocol) list[idx].proto = serverProtocol;
-          localStorage.setItem('phonepc_saved_pcs', JSON.stringify(list));
-        }
-      } catch (e) {}
-    } else {
-      try {
-        localStorage.setItem('phonepc_last_id', currentId);
-        localStorage.setItem('phonepc_last_pin', currentPin);
-      } catch (e) {}
-    }
+    const { host, proto } = getServerAddress();
+    storageSet('phonepc_last_host', host);
+    storageSet('phonepc_last_proto', proto);
+    if (!currentAuthToken) storageSet('phonepc_last_id', currentId);
+    hostAddresses = payload.addresses || null;
+    syncSavedPcRecord(payload, host, proto);
 
     checkAppVersion();
     vibrate(40);
@@ -743,56 +1317,79 @@
     updateSavePcButtonUI();
 
     // Auto-save PC if requested and not already authenticated by token
-    const checkAutoSavePc = document.getElementById('check-auto-save-pc');
     if (checkAutoSavePc && checkAutoSavePc.checked && !currentAuthToken) {
-      setTimeout(() => {
-        if (isAuthenticated) {
-          requestSavePc();
-        }
-      }, 700);
+      // Ask once only, not again after every reconnect
+      checkAutoSavePc.checked = false;
+      setTimeout(requestSavePc, 700);
     }
   }
 
-  function handleAuthFail(errMsg) {
-    isAuthenticated = false;
+  // Leaves the controller and drops everything that belongs to this login
+  function endSession() {
+    if (isAudioEnabled) toggleAudio(false);
+    closeSocket();
+    isSessionActive = false;
+    currentPin = '';
     currentAuthToken = '';
-    authError.textContent = errMsg;
-    authError.classList.remove('hidden');
-    authScreen.classList.remove('hidden');
+    hostAddresses = null;
+    sessionRecordToken = '';
+    forgetSessionLogin();
+    stopScreenStream();
+    closeSettings();
     controllerScreen.classList.add('hidden');
+    authScreen.classList.remove('hidden');
+    lockPortrait();
+    renderSavedPcs();
+  }
+
+  function handleAuthFail(errMsg) {
+    endSession();
+    showAuthError(errMsg);
     vibrate([40, 60, 40]);
   }
 
   let pingTimer = null;
-  let lastPingSentTime = 0;
-  let lastPongReceivedTime = Date.now();
+  let lastPingTickTime = 0;
+  let pingPendingSince = 0;   // oldest ping without any message after it
+  let lastPongPingTime = 0;   // send time of the last ping the PC answered
+
+  function sendPing() {
+    const now = Date.now();
+    if (!pingPendingSince) pingPendingSince = now;
+    sendPayload('ping', { time: now });
+    return now;
+  }
 
   function startPingInterval() {
     stopPingInterval();
-    lastPongReceivedTime = Date.now();
+    lastPingTickTime = Date.now();
     pingTimer = setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN && isAuthenticated) {
-        if (Date.now() - lastPongReceivedTime > 12000) {
-          console.warn('[Ping] No message received from PC in 12s. Half-open socket detected, reconnecting...');
-          try { ws.close(); } catch (e) {}
-          connectWebSocket(currentId, currentPin, currentAuthToken);
-          return;
-        }
-        lastPingSentTime = Date.now();
-        sendPayload('ping', { time: lastPingSentTime });
+      const now = Date.now();
+      // Time in which this page was frozen (sleep, alert window) does not count as silence of the PC
+      const wasFrozen = now - lastPingTickTime > 6000;
+      lastPingTickTime = now;
+      if (wasFrozen || isSavePcModalOpen()) pingPendingSince = 0;
+
+      if (pingPendingSince && now - pingPendingSince > 12000) {
+        console.warn('[Ping] No message received from PC in 12s. Half-open socket detected, reconnecting...');
+        connectWebSocket();
+        return;
       }
+      sendPing();
     }, 2500);
   }
 
   function stopPingInterval() {
     if (pingTimer) clearInterval(pingTimer);
     pingTimer = null;
+    pingPendingSince = 0;
   }
 
+  // Returns false when the message could not be sent
   function sendPayload(type, payload = {}) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type, payload }));
-    }
+    if (!isAuthenticated || !ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify({ type, payload }));
+    return true;
   }
 
   // --------------------------------------------------------------------------
@@ -802,31 +1399,35 @@
     e.preventDefault();
     const id = inputPartnerId.value;
     const pin = inputPin.value;
+    const typedHost = inputServerHost ? inputServerHost.value.trim() : '';
+    const host = typedHost.replace(/^https?:\/\//i, '').replace(/[/?#].*$/, '');
 
-    if (inputServerHost && inputServerHost.value.trim()) {
-      let hostVal = inputServerHost.value.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-      serverHost = hostVal;
-      serverProtocol = hostVal.includes('trycloudflare.com') ? 'https:' : 'http:';
-      try {
-        localStorage.setItem('phonepc_last_host', serverHost);
-        localStorage.setItem('phonepc_last_proto', serverProtocol);
-      } catch (e) {}
+    if (!host && !location.host) {
+      showAuthError('PC 주소를 입력하거나, 위의 [📷 PC 화면의 QR 코드 스캔]을 눌러 연결하세요.');
+      return;
     }
-
-    if (!serverHost && !location.host) {
-      authError.textContent = 'PC 주소를 입력하거나, 위의 [📷 PC 화면의 QR 코드 스캔]을 눌러 연결하세요.';
-      authError.classList.remove('hidden');
+    if (host && !HOST_PATTERN.test(host)) {
+      showAuthError('PC 주소 형식이 올바르지 않습니다. 예: 192.168.0.2:8080 또는 xxx.trycloudflare.com');
       return;
     }
 
     if (!id || !pin) {
-      authError.textContent = '파트너 ID와 비밀번호를 모두 입력해 주세요.';
-      authError.classList.remove('hidden');
+      showAuthError('파트너 ID와 비밀번호를 모두 입력해 주세요.');
       return;
     }
-    authError.classList.add('hidden');
-    currentAuthToken = '';
-    connectWebSocket(id, pin);
+    const target = makeConnectTarget(id, pin);
+    if (!target) {
+      showAuthError('파트너 ID는 숫자 9자리, 비밀번호는 숫자 4~8자리로 입력해 주세요.');
+      return;
+    }
+
+    if (host) {
+      const typedProto = cleanProto(typedHost.split('//')[0]);
+      setServer(host, typedProto || (host === serverHost && serverProtocol) || guessProto(host));
+    } else {
+      setServer('', '');
+    }
+    startLogin({ id: target.id, pin: target.pin });
   });
 
   inputPartnerId.addEventListener('input', (e) => {
@@ -845,16 +1446,7 @@
       try {
         sessionStorage.setItem('phonepc_manual_disconnect', '1');
       } catch (e) {}
-      isAuthenticated = false;
-      currentAuthToken = '';
-      sendPayload('release_all_keys');
-      if (isAudioEnabled) toggleAudio(false);
-      stopScreenStream();
-      if (ws) ws.close();
-      controllerScreen.classList.add('hidden');
-      authScreen.classList.remove('hidden');
-      lockPortrait();
-      renderSavedPcs();
+      endSession();
     }
   });
 
@@ -866,6 +1458,13 @@
   const scannerStatusText = document.getElementById('scanner-status-text');
   const btnToggleCameraFit = document.getElementById('btn-toggle-camera-fit');
   let isCameraContain = false;
+  let scanSession = 0;   // changes whenever the scanner opens or closes
+
+  // The Android app can only offer existing photos here, a browser opens the camera app
+  const photoButtonName = isNativeApp ? '사진에서 QR 선택' : '카메라 앱으로 직접 촬영';
+  if (isNativeApp && btnCameraFallback) {
+    btnCameraFallback.textContent = `🖼️ ${photoButtonName}`;
+  }
 
   if (btnToggleCameraFit) {
     btnToggleCameraFit.addEventListener('click', () => {
@@ -882,6 +1481,8 @@
   }
 
   async function startCameraScanner() {
+    stopCameraScanner();
+    const session = ++scanSession;
     cameraModal.classList.remove('hidden');
     isScanningQr = true;
     if (scannerStatusText) scannerStatusText.textContent = '카메라를 준비하고 있습니다...';
@@ -889,10 +1490,8 @@
     // 1. In Android native app: request camera permission if not yet granted
     if (window.AndroidBridge && window.AndroidBridge.requestCameraPermission) {
       if (window.AndroidBridge.hasCameraPermission && !window.AndroidBridge.hasCameraPermission()) {
-        window.onCameraPermissionGranted = () => {
-          window.onCameraPermissionGranted = null;
-          startCameraScanner();
-        };
+        window.onCameraPermissionGranted = startCameraScanner;
+        window.onCameraPermissionDenied = handleCameraDenied;
         window.AndroidBridge.requestCameraPermission();
         return;
       }
@@ -901,48 +1500,65 @@
     // 2. Check if getUserMedia is supported
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       if (scannerStatusText) {
-        scannerStatusText.textContent = '웹 브라우저 보안 정책으로 실시간 카메라가 지원되지 않습니다. 아래 [카메라 앱으로 직접 촬영] 버튼을 눌러주세요.';
+        scannerStatusText.textContent = `웹 브라우저 보안 정책으로 실시간 카메라가 지원되지 않습니다. 아래 [${photoButtonName}] 버튼을 눌러주세요.`;
       }
       return;
     }
 
     try {
-      cameraStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1280 },
           height: { ideal: 720 }
         }
       });
+      if (session !== scanSession) {
+        // Closed while the camera was starting
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      cameraStream = stream;
       qrVideo.srcObject = cameraStream;
       qrVideo.style.objectFit = isCameraContain ? 'contain' : 'cover';
       qrVideo.setAttribute('playsinline', 'true');
       qrVideo.setAttribute('autoplay', 'true');
       qrVideo.setAttribute('muted', 'true');
       await qrVideo.play();
+      if (session !== scanSession) return;
       if (scannerStatusText) scannerStatusText.textContent = 'QR 코드가 사각형 안에 들어오면 자동으로 인식됩니다.';
-      requestAnimationFrame(scanQrFrame);
+      scanQrFrame(session);
     } catch (err) {
+      if (session !== scanSession) return;
       console.warn('getUserMedia error:', err);
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-        if (scannerStatusText) {
-          scannerStatusText.textContent = '카메라 접근 권한이 필요합니다. 아래 [카메라 앱으로 직접 촬영]을 이용하시거나 설정에서 권한을 허용해 주세요.';
-        }
-        if (window.AndroidBridge && window.AndroidBridge.openAppSettings) {
-          if (confirm('카메라 권한이 거부되었습니다. 앱 설정으로 이동하여 카메라 권한을 켜시겠습니까?')) {
-            window.AndroidBridge.openAppSettings();
-          }
-        }
+        handleCameraDenied();
       } else {
         if (scannerStatusText) {
-          scannerStatusText.textContent = '카메라 실행 실패. 아래 [카메라 앱으로 직접 촬영] 버튼을 눌러주세요.';
+          scannerStatusText.textContent = `카메라 실행 실패. 아래 [${photoButtonName}] 버튼을 눌러주세요.`;
         }
+      }
+    }
+  }
+
+  function handleCameraDenied() {
+    if (scannerStatusText) {
+      scannerStatusText.textContent = `카메라 접근 권한이 필요합니다. 아래 [${photoButtonName}]을 이용하시거나 설정에서 권한을 허용해 주세요.`;
+    }
+    if (window.AndroidBridge && window.AndroidBridge.openAppSettings) {
+      if (confirm('카메라 권한이 거부되었습니다. 앱 설정으로 이동하여 카메라 권한을 켜시겠습니까?')) {
+        // Nothing restarts the scanner after the settings screen, so do not leave it open
+        stopCameraScanner();
+        window.AndroidBridge.openAppSettings();
       }
     }
   }
 
   function stopCameraScanner() {
     isScanningQr = false;
+    scanSession++;
+    window.onCameraPermissionGranted = null;
+    window.onCameraPermissionDenied = null;
     if (cameraStream) {
       cameraStream.getTracks().forEach((track) => track.stop());
       cameraStream = null;
@@ -953,34 +1569,34 @@
     cameraModal.classList.add('hidden');
   }
 
-  function scanQrFrame() {
-    if (!isScanningQr) return;
+  // Decoding time grows with the pixel count, so shrink the picture first
+  function decodeQr(source, width, height, maxSide, inversionAttempts) {
+    if (!window.jsQR || !width || !height) return '';
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    const canvas = qrCanvas;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = window.jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts });
+    return (code && code.data) || '';
+  }
+
+  function scanQrFrame(session) {
+    if (session !== scanSession) return;
 
     if (qrVideo.readyState === qrVideo.HAVE_ENOUGH_DATA) {
-      const canvas = qrCanvas;
-      const ctx = canvas.getContext('2d');
-      canvas.width = qrVideo.videoWidth;
-      canvas.height = qrVideo.videoHeight;
-      ctx.drawImage(qrVideo, 0, 0, canvas.width, canvas.height);
-
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      if (window.jsQR) {
-        const code = window.jsQR(imageData.data, imageData.width, imageData.height, {
-          inversionAttempts: 'dontInvert',
-        });
-
-        if (code && code.data) {
-          vibrate(40);
-          stopCameraScanner();
-          handleScannedData(code.data);
-          return;
-        }
+      const data = decodeQr(qrVideo, qrVideo.videoWidth, qrVideo.videoHeight, 640, 'dontInvert');
+      if (data) {
+        vibrate(40);
+        stopCameraScanner();
+        handleScannedData(data);
+        return;
       }
     }
 
-    if (isScanningQr) {
-      requestAnimationFrame(scanQrFrame);
-    }
+    setTimeout(() => scanQrFrame(session), 120);
   }
 
   function handleQrFileSelected(e) {
@@ -988,84 +1604,40 @@
     if (!file) return;
 
     if (scannerStatusText) scannerStatusText.textContent = '사진에서 QR 코드를 분석 중...';
+    const showNotFound = () => {
+      if (scannerStatusText) {
+        scannerStatusText.textContent = 'QR 코드를 찾지 못했습니다. 다시 촬영해 주세요.';
+      }
+      alert('QR 코드를 인식하지 못했습니다. QR 코드가 선명하게 나오도록 다시 촬영해 주세요.');
+    };
     const reader = new FileReader();
     reader.onload = function (evt) {
       const img = new Image();
       img.onload = function () {
-        const canvas = qrCanvas;
-        const ctx = canvas.getContext('2d');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        ctx.drawImage(img, 0, 0, img.width, img.height);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-
-        if (window.jsQR) {
-          const code = window.jsQR(imageData.data, imageData.width, imageData.height, {
-            inversionAttempts: 'attemptBoth'
-          });
-          if (code && code.data) {
-            vibrate(40);
-            stopCameraScanner();
-            handleScannedData(code.data);
-            return;
-          }
+        const data = decodeQr(img, img.width, img.height, 1200, 'attemptBoth');
+        if (data) {
+          vibrate(40);
+          stopCameraScanner();
+          handleScannedData(data);
+          return;
         }
-        if (scannerStatusText) {
-          scannerStatusText.textContent = 'QR 코드를 찾지 못했습니다. 다시 촬영해 주세요.';
-        }
-        alert('QR 코드를 인식하지 못했습니다. QR 코드가 선명하게 나오도록 다시 촬영해 주세요.');
+        showNotFound();
       };
+      img.onerror = showNotFound;
       img.src = evt.target.result;
     };
+    reader.onerror = showNotFound;
     reader.readAsDataURL(file);
     e.target.value = '';
   }
 
+  // The user scanned this code inside the app, so an unknown host needs no extra question
   function handleScannedData(dataStr) {
-    try {
-      let id = null;
-      let pin = null;
-
-      if (dataStr.includes('?')) {
-        const url = dataStr.includes('://') ? new URL(dataStr) : new URL(dataStr, 'http://dummy.com');
-        id = url.searchParams.get('id');
-        pin = url.searchParams.get('pin');
-        const scannedHost = url.searchParams.get('host');
-        const scannedProto = url.searchParams.get('proto');
-
-        if (scannedHost) {
-          serverHost = scannedHost;
-          if (inputServerHost) inputServerHost.value = serverHost;
-          try { localStorage.setItem('phonepc_last_host', serverHost); } catch (e) {}
-        } else if (dataStr.includes('://') && url.host && url.host !== 'dummy.com') {
-          serverHost = url.host;
-          if (inputServerHost) inputServerHost.value = serverHost;
-          try { localStorage.setItem('phonepc_last_host', serverHost); } catch (e) {}
-        }
-
-        if (scannedProto) {
-          serverProtocol = scannedProto.endsWith(':') ? scannedProto : (scannedProto + ':');
-          try { localStorage.setItem('phonepc_last_proto', serverProtocol); } catch (e) {}
-        } else if (dataStr.includes('://') && url.protocol && url.protocol !== 'http:' && url.protocol !== 'file:') {
-          serverProtocol = url.protocol;
-          try { localStorage.setItem('phonepc_last_proto', serverProtocol); } catch (e) {}
-        }
-      } else if (dataStr.includes(':')) {
-        const parts = dataStr.split(':');
-        id = parts[0].trim();
-        pin = parts[1].trim();
-      }
-
-      if (id && pin) {
-        inputPartnerId.value = id;
-        inputPin.value = pin;
-        currentAuthToken = '';
-        connectWebSocket(id, pin);
-      } else {
-        alert('올바른 PhonePC Remote QR 코드가 아닙니다: ' + dataStr);
-      }
-    } catch (e) {
-      alert('QR 코드 인식 실패: ' + e.message);
+    const target = parseConnectText(dataStr);
+    if (target) {
+      startLogin(target);
+    } else {
+      alert('올바른 PhonePC Remote QR 코드가 아닙니다: ' + dataStr);
     }
   }
 
@@ -1079,34 +1651,65 @@
   // --------------------------------------------------------------------------
   // Auto-Connect from URL parameters or LocalStorage & App Deep Linking
   // --------------------------------------------------------------------------
+  const SESSION_LOGIN_KEY = 'phonepc_session_login';
+
+  function forgetSessionLogin() {
+    try { sessionStorage.removeItem(SESSION_LOGIN_KEY); } catch (e) {}
+  }
+
+  function readSessionLogin() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(SESSION_LOGIN_KEY)) || {};
+      return makeConnectTarget(saved.id, saved.pin, saved.host, saved.proto);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function loginFromUrl(target) {
+    startLogin(target);
+    // The PIN is removed from the address bar below, this copy lets a page reload connect again
+    try { sessionStorage.setItem(SESSION_LOGIN_KEY, JSON.stringify(target)); } catch (e) {}
+  }
+
   function checkUrlAutoConnect() {
     const params = new URLSearchParams(window.location.search);
-    const paramId = params.get('id');
-    const paramPin = params.get('pin');
-    const paramHost = params.get('host');
-    const paramProto = params.get('proto');
-
-    if (paramHost) {
-      serverHost = paramHost;
-      try {
-        localStorage.setItem('phonepc_last_host', serverHost);
-      } catch (e) {}
-      if (inputServerHost) inputServerHost.value = serverHost;
-    }
-    if (paramProto) {
-      serverProtocol = paramProto.endsWith(':') ? paramProto : (paramProto + ':');
-      try {
-        localStorage.setItem('phonepc_last_proto', serverProtocol);
-      } catch (e) {}
+    const isWebPage = /^https?:$/.test(location.protocol);
+    const linkTarget = makeConnectTarget(params.get('id'), params.get('pin'), params.get('host'), params.get('proto'));
+    // The QR code of a PC opens that PC's own page and names no host
+    if (linkTarget && !linkTarget.host && isWebPage) {
+      linkTarget.host = location.host;
+      linkTarget.proto = location.protocol;
     }
 
     // Configure open-in-app banner and deep link intent for mobile browsers
-    setupAppLauncher(paramId, paramPin, paramHost, paramProto);
+    setupAppLauncher(linkTarget);
 
-    if (paramId && paramPin) {
-      inputPartnerId.value = paramId;
-      inputPin.value = paramPin;
-      connectWebSocket(paramId, paramPin);
+    // Keep the PIN out of the browser history
+    if (isWebPage && (params.has('id') || params.has('pin'))) {
+      history.replaceState(null, '', location.pathname);
+    }
+
+    const savedPcs = getSavedPcs().filter((p) => p.token);
+    const onlySavedPc = savedPcs.length === 1 ? savedPcs[0] : null;
+
+    // Android opened the app again with an old link, whose address and PIN may be out of date
+    if (params.get('restored') === '1') {
+      const savedPc = savedPcs.find((p) => linkTarget && isHostOfPc(p, linkTarget.host)) || onlySavedPc;
+      if (savedPc) {
+        connectWithSavedPc(savedPc);
+        return;
+      }
+    }
+
+    if (linkTarget && confirmTarget(linkTarget)) {
+      loginFromUrl(linkTarget);
+      return;
+    }
+
+    const sessionLogin = isWebPage ? readSessionLogin() : null;
+    if (sessionLogin) {
+      loginFromUrl(sessionLogin);
       return;
     }
 
@@ -1117,37 +1720,26 @@
     } catch (e) {}
 
     if (!isManualDisconnect) {
-      const savedPcs = getSavedPcs();
-      if (savedPcs.length > 0) {
-        // Find matching saved PC by current host, or default to first saved PC
-        const matched = savedPcs.find((p) => p.host && location.host && p.host === location.host) || (savedPcs.length === 1 ? savedPcs[0] : null);
-        if (matched && matched.token) {
-          console.log('[AutoConnect] 등록된 컴퓨터 발견! 토큰으로 즉시 자동 연결합니다...');
-          connectWithSavedPc(matched);
-          return;
-        }
+      // A web page connects by itself only to the PC that serves it, the app to its only saved PC
+      const matched = isWebPage ? savedPcs.find((p) => !p.host || p.host === location.host) : onlySavedPc;
+      if (matched) {
+        console.log('[AutoConnect] 등록된 컴퓨터 발견! 토큰으로 즉시 자동 연결합니다...');
+        connectWithSavedPc(matched);
+        return;
       }
     }
 
-    try {
-      const lastId = localStorage.getItem('phonepc_last_id');
-      if (lastId && inputPartnerId) {
-        let val = lastId.replace(/\D/g, '');
-        if (val.length === 9) {
-          inputPartnerId.value = `${val.slice(0, 3)} ${val.slice(3, 6)} ${val.slice(6)}`;
-        } else {
-          inputPartnerId.value = lastId;
-        }
-      }
-      // Note: Do NOT prefill inputPin with stale expired PIN
-    } catch (e) {}
+    const lastId = storageGet('phonepc_last_id');
+    if (lastId && inputPartnerId) {
+      inputPartnerId.value = formatPartnerId(lastId.replace(/\D/g, ''));
+    }
+    // Note: Do NOT prefill inputPin with stale expired PIN
   }
 
   // --------------------------------------------------------------------------
   // Mobile Browser to Native App Launcher & Intent Dispatcher
   // --------------------------------------------------------------------------
-  function setupAppLauncher(paramId, paramPin, paramHost, paramProto) {
-    const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.isNativeApp === 'function' && window.AndroidBridge.isNativeApp());
+  function setupAppLauncher(linkTarget) {
     if (isNativeApp) {
       if (openInAppBanner) openInAppBanner.classList.add('hidden');
       return;
@@ -1158,17 +1750,20 @@
       return;
     }
 
-    const targetHost = paramHost || location.host || serverHost || '127.0.0.1:8080';
-    const targetProto = (paramProto || location.protocol || 'http:').replace(':', '');
-    const cleanId = (paramId || (inputPartnerId ? inputPartnerId.value : '') || '').replace(/\D/g, '');
-    const cleanPin = (paramPin || (inputPin ? inputPin.value : '') || '').trim();
+    const targetHost = (linkTarget && linkTarget.host) || location.host || serverHost;
+    const targetProto = ((linkTarget && linkTarget.proto) || location.protocol).replace(':', '');
+    const cleanId = linkTarget ? linkTarget.id : '';
+    const cleanPin = linkTarget ? linkTarget.pin : '';
 
     // Construct Android Chrome Intent URL
     // When clicked or navigated, Chrome automatically hands off to com.phonepc.remote if installed
-    const intentUrl = `intent://connect?id=${encodeURIComponent(cleanId)}&pin=${encodeURIComponent(cleanPin)}&host=${encodeURIComponent(targetHost)}&proto=${encodeURIComponent(targetProto)}#Intent;scheme=phonepc;package=com.phonepc.remote;end`;
+    const buildIntentUrl = (extras) => `intent://connect?id=${encodeURIComponent(cleanId)}&pin=${encodeURIComponent(cleanPin)}&host=${encodeURIComponent(targetHost)}&proto=${encodeURIComponent(targetProto)}#Intent;scheme=phonepc;package=com.phonepc.remote;${extras}end`;
+    const intentUrl = buildIntentUrl('');
 
     if (btnOpenInApp) {
-      btnOpenInApp.href = intentUrl;
+      // Only for a real tap: on the automatic attempt below Chrome would start the APK download by itself
+      const apkUrl = `${location.origin}/download/apk`;
+      btnOpenInApp.href = buildIntentUrl(`S.browser_fallback_url=${encodeURIComponent(apkUrl)};`);
     }
 
     // Show the banner so the user can easily tap to open in app or download APK
@@ -1180,7 +1775,7 @@
         const attemptKey = `phonepc_intent_attempt_${cleanId}_${cleanPin}`;
         if (!sessionStorage.getItem(attemptKey)) {
           sessionStorage.setItem(attemptKey, '1');
-          console.log('[AppLauncher] Auto-dispatching intent to open native app:', intentUrl);
+          console.log('[AppLauncher] Auto-dispatching intent to open native app');
           setTimeout(() => {
             window.location.href = intentUrl;
           }, 150);
@@ -1194,70 +1789,189 @@
   // --------------------------------------------------------------------------
   // Deep Link handler exposed to Android Native Bridge
   // --------------------------------------------------------------------------
+  // Always returns true: a link that is not usable is ignored and must not reload the page
   window.handleDeepLinkConnect = function(id, pin, host, proto) {
-    console.log('[DeepLink] Received deep link connect:', { id, pin, host, proto });
-    if (host) {
-      serverHost = host;
-      try {
-        localStorage.setItem('phonepc_last_host', host);
-      } catch (e) {}
-      if (inputServerHost) inputServerHost.value = host;
+    const target = makeConnectTarget(id, pin, host, proto);
+    if (target) {
+      // confirm() blocks, so answer the native side first
+      setTimeout(() => {
+        if (confirmTarget(target)) startLogin(target);
+      }, 0);
     }
-    if (proto) {
-      serverProtocol = proto.endsWith(':') ? proto : (proto + ':');
-      try {
-        localStorage.setItem('phonepc_last_proto', serverProtocol);
-      } catch (e) {}
+    return true;
+  };
+
+  // Android Back button. Returns true when the page handled it.
+  window.handleNativeBack = function() {
+    if (!cameraModal.classList.contains('hidden')) {
+      stopCameraScanner();
+    } else if (isSavePcModalOpen()) {
+      cancelSavePc();
+    } else if (!isSessionActive) {
+      return false;
+    } else if (!settingsModal.classList.contains('hidden')) {
+      closeSettings();
+    } else if (isRadialOpen) {
+      toggleRadialMenu(false);
+    } else if (isKbOpen) {
+      toggleKeyboard(false);
+    } else if (isScrollOpen) {
+      toggleScrollPanel(false);
+    } else {
+      setTimeout(() => btnDisconnect.click(), 0);
     }
-    if (id && pin) {
-      if (inputPartnerId) inputPartnerId.value = id;
-      if (inputPin) inputPin.value = pin;
-      if (ws) {
-        try {
-          ws.close();
-        } catch (e) {}
-      }
-      connectWebSocket(id, pin);
-    }
+    return true;
   };
 
   // --------------------------------------------------------------------------
   // Saved PCs & Passwordless Instant Connection
   // --------------------------------------------------------------------------
+  let deviceId = storageGet('phonepc_device_id');
   function getOrCreateDeviceId() {
-    let id = localStorage.getItem('phonepc_device_id');
-    if (!id) {
-      id = 'dev_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
-      localStorage.setItem('phonepc_device_id', id);
+    if (!deviceId) {
+      deviceId = 'dev_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+      storageSet('phonepc_device_id', deviceId);
     }
-    return id;
+    return deviceId;
   }
 
   function getSavedPcs() {
     try {
-      const data = localStorage.getItem('phonepc_saved_pcs');
-      return data ? JSON.parse(data) : [];
+      const list = JSON.parse(storageGet('phonepc_saved_pcs'));
+      return Array.isArray(list) ? list.filter(Boolean) : [];
     } catch (e) {
       return [];
     }
   }
 
   function savePcRecord(pcRecord) {
-    try {
-      let list = getSavedPcs();
-      list = list.filter((p) => p.token !== pcRecord.token && p.id !== pcRecord.id);
-      list.unshift(pcRecord);
-      localStorage.setItem('phonepc_saved_pcs', JSON.stringify(list));
-      renderSavedPcs();
-    } catch (e) {}
+    const list = getSavedPcs().filter((p) => p.token !== pcRecord.token && p.id !== pcRecord.id);
+    list.unshift(pcRecord);
+    storageSet('phonepc_saved_pcs', JSON.stringify(list));
+    renderSavedPcs();
   }
 
-  function deleteSavedPc(tokenOrId) {
-    if (confirm('저장된 컴퓨터를 목록에서 삭제하시겠습니까?')) {
-      let list = getSavedPcs().filter((p) => p.token !== tokenOrId && p.id !== tokenOrId);
-      localStorage.setItem('phonepc_saved_pcs', JSON.stringify(list));
-      renderSavedPcs();
+  // Older versions stored 'file:' as protocol
+  function getSavedPcProto(pc) {
+    return cleanProto(pc.proto) || guessProto(pc.host);
+  }
+
+  function isHostOfPc(pc, host) {
+    return !!host && (pc.host === host || pc.tunnel === host || pc.lan === host);
+  }
+
+  // Stores where the PC says it can be reached: its address on the Wi-Fi and its internet address.
+  // One of them usually still works after the other has changed. An empty value (tunnel restarting,
+  // no network for a moment) keeps the old address: trying a dead one costs nothing.
+  function setPcAddresses(pc, addresses) {
+    if (!addresses || typeof addresses !== 'object') return;
+    ['lan', 'tunnel'].forEach((kind) => {
+      const value = addresses[kind];
+      if (value && typeof value === 'string' && HOST_PATTERN.test(value)) pc[kind] = value;
+    });
+  }
+
+  // Moves a saved PC to the address of this session. Only for a PC that proved that it knows the token.
+  function movePcRecord(token, payload, host, proto) {
+    const list = getSavedPcs();
+    const pc = list.find((p) => p.token === token);
+    if (!pc) return;
+    pc.host = host;
+    pc.proto = proto;
+    pc.proven = true;
+    pc.id = payload.pc_id || currentId || pc.id;
+    if (payload.pc_name) pc.name = payload.pc_name;
+    setPcAddresses(pc, hostAddresses);
+    sessionRecordToken = token;
+    storageSet('phonepc_saved_pcs', JSON.stringify(list));
+  }
+
+  // Called after every login. Neither the ID (printed in every QR code) nor anything else the PC
+  // merely says shows which PC answered: only its proof that it knows a saved token does.
+  function syncSavedPcRecord(payload, host, proto) {
+    sessionRecordToken = '';
+    if (currentAuthToken) {
+      if (isHostProven) movePcRecord(currentAuthToken, payload, host, proto);
+      return;
     }
+    // Login with PIN or QR code: this is how the user repairs a saved PC whose addresses are all gone.
+    // The proof is asked for on sockets of their own, because a refusal would end this login.
+    const sock = ws;
+    getSavedPcs().filter((p) => p.token).forEach((pc) => {
+      checkHostKnowsToken({ host, proto }, pc.token, () => {
+        if (sock !== ws || !isAuthenticated) return;
+        movePcRecord(pc.token, payload, host, proto);
+        updateSavePcButtonUI();
+      });
+    });
+  }
+
+  // The PC got a new address while this phone is connected
+  function handleHostAddresses(addresses) {
+    hostAddresses = addresses || null;
+    if (!sessionRecordToken) return;
+    const list = getSavedPcs();
+    const pc = list.find((p) => p.token === sessionRecordToken);
+    if (!pc) return;
+    setPcAddresses(pc, addresses);
+    storageSet('phonepc_saved_pcs', JSON.stringify(list));
+  }
+
+  function deleteSavedPc(pc) {
+    if (confirm('저장된 컴퓨터를 목록에서 삭제하시겠습니까?')) {
+      const list = getSavedPcs().filter((p) => (pc.token ? p.token !== pc.token : p.id !== pc.id));
+      storageSet('phonepc_saved_pcs', JSON.stringify(list));
+      renderSavedPcs();
+      if (pc.token && pc.token === currentAuthToken) endSession(); // a connect attempt may be running
+      forgetPcOnHost(pc);
+    }
+  }
+
+  // Best effort: also cancel the registration on the PC, over sockets of its own
+  function forgetPcOnHost(pc) {
+    if (!pc.token) return;
+    const key = makeTokenKey(pc.token);
+    const isSecure = getSavedPcProto(pc) === 'https:' || location.protocol === 'https:';
+    const first = { host: pc.host || location.host, proto: isSecure ? 'https:' : 'http:' };
+    const socks = getPcTargets(pc, first).map(openSocket).filter(Boolean);
+    let openCount = socks.length;
+    let wasRefused = false;   // a PC answered that it does not know this phone (any more)
+    let isFinished = false;
+
+    const finish = (isDone) => {
+      if (isFinished) return;
+      isFinished = true;
+      clearTimeout(timer);
+      socks.forEach(detachSocket);
+      if (!isDone) showNotice('PC에 연결하지 못해 PC 쪽의 기기 등록은 그대로 남아 있습니다.');
+    };
+    const timer = setTimeout(() => finish(wasRefused), CONNECT_TIMEOUT_MS);
+    if (!openCount) finish(false);
+
+    socks.forEach((sock) => {
+      const nonce = makeNonce();
+      let isLoginSent = false;   // this socket showed that it is the PC, and got our login
+      const drop = () => {
+        detachSocket(sock);
+        openCount -= 1;
+        if (!openCount) finish(wasRefused);
+      };
+      sock.onopen = () => sendJson(sock, 'auth_token_start', { key_id: getTokenKeyId(key), nonce });
+      sock.onclose = drop;
+      sock.onmessage = (event) => {
+        let msg = {};
+        try { msg = JSON.parse(event.data) || {}; } catch (e) {}
+        if (isLoginSent && msg.type === 'auth_success') {
+          sendJson(sock, 'forget_pc');
+          finish(true);
+        } else if (!isLoginSent && answerTokenLogin(sock, key, nonce, pc, msg)) {
+          isLoginSent = true;
+        } else {
+          wasRefused = wasRefused || msg.type === 'auth_fail';
+          drop();
+        }
+      };
+    });
   }
 
   function escapeHtml(str) {
@@ -1313,7 +2027,7 @@
 
       item.querySelector('.btn-saved-delete').addEventListener('click', (e) => {
         e.stopPropagation();
-        deleteSavedPc(pc.token || pc.id);
+        deleteSavedPc(pc);
       });
 
       savedPcsList.appendChild(item);
@@ -1325,37 +2039,20 @@
       if (sessionStorage) sessionStorage.removeItem('phonepc_manual_disconnect');
     } catch (e) {}
 
-    // Priority: If current browser is already connected to the host web server (not file: and not local dummy)
-    if (location.host && location.protocol.startsWith('http') && !location.host.includes('localhost') && !location.host.includes('127.0.0.1')) {
-      serverHost = location.host;
-      serverProtocol = location.protocol;
-    } else if (pc.host) {
-      serverHost = pc.host;
-      if (pc.proto) serverProtocol = pc.proto;
-    } else if (location.host && location.protocol.startsWith('http')) {
-      serverHost = location.host;
-      serverProtocol = location.protocol;
-    }
-
-    if (inputServerHost) inputServerHost.value = serverHost || '';
-    if (inputPartnerId) {
-      inputPartnerId.value = pc.id && pc.id.length === 9
-        ? `${pc.id.slice(0, 3)} ${pc.id.slice(3, 6)} ${pc.id.slice(6)}`
-        : (pc.id || '');
-    }
-    if (inputPin) inputPin.value = '';
-
-    currentId = pc.id || '';
-    currentPin = '';
-    currentAuthToken = pc.token || '';
-
-    authError.classList.add('hidden');
-    connectWebSocket(currentId, '', currentAuthToken);
+    // Every address this PC was seen at is tried (connectWebSocket). If all are gone, a PIN login repairs it (syncSavedPcRecord).
+    startLogin({
+      id: pc.id || '',
+      token: pc.token || '',
+      host: pc.host || location.host,
+      proto: pc.host ? getSavedPcProto(pc) : location.protocol
+    });
   }
 
   function updateSavePcButtonUI() {
     const savedList = getSavedPcs();
-    const isAlreadySaved = !!(currentAuthToken || savedList.some((p) => p.token && (p.id === currentId || (p.host && p.host === serverHost))));
+    // A record with the same ID but an old address cannot connect any more, so it does not count as saved
+    const { host } = getServerAddress();
+    const isAlreadySaved = !!(currentAuthToken || savedList.some((p) => p.token && p.id === currentId && p.host === host));
     if (btnSavePc) {
       if (isAlreadySaved) {
         btnSavePc.classList.remove('btn-save-highlight');
@@ -1378,13 +2075,38 @@
   }
 
   let savePcTimeoutTimer = null;
+  let pendingSaveSocket = null;   // socket that sent request_save_pc and still waits for the answer
+
+  function isSavePcModalOpen() {
+    return !!savePcModal && !savePcModal.classList.contains('hidden');
+  }
+
+  function closeSavePcModal() {
+    clearTimeout(savePcTimeoutTimer);
+    pendingSaveSocket = null;
+    if (savePcModal) {
+      savePcModal.classList.add('hidden');
+    }
+  }
+
   function requestSavePc() {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || isSavePcModalOpen()) return;
 
     if (currentAuthToken) {
       alert('이미 이 컴퓨터가 "저장된 컴퓨터"로 등록되어 있습니다.\n\n다음 접속부터 비밀번호나 QR 없이 즉시 연결됩니다.');
       return;
     }
+
+    let devName = '내 스마트폰';
+    if (navigator.userAgent.includes('Android')) devName = '안드로이드폰';
+    else if (navigator.userAgent.includes('iPhone')) devName = '아이폰';
+
+    const isSent = sendPayload('request_save_pc', {
+      device_id: getOrCreateDeviceId(),
+      device_name: devName
+    });
+    if (!isSent) return;
+    pendingSaveSocket = ws;
 
     // 1. Temporarily pause mirroring/sharing
     stopScreenStream();
@@ -1395,69 +2117,52 @@
     }
 
     // Close settings modal if open
-    if (settingsModal && !settingsModal.classList.contains('hidden')) {
-      settingsModal.classList.add('hidden');
-    }
+    closeSettings();
 
-    const devId = getOrCreateDeviceId();
-    let devName = '내 스마트폰';
-    if (navigator.userAgent.includes('Android')) devName = '안드로이드폰';
-    else if (navigator.userAgent.includes('iPhone')) devName = '아이폰';
-
-    if (savePcTimeoutTimer) clearTimeout(savePcTimeoutTimer);
     savePcTimeoutTimer = setTimeout(() => {
-      if (savePcModal && !savePcModal.classList.contains('hidden')) {
-        savePcModal.classList.add('hidden');
-        if (liveScreenImg && isScreenMirrorOn) {
-          restartScreenStream();
-        }
-        alert('PC에서 본인 확인 응답 시간이 초과되었습니다.\nPC 화면에 확인 창이 나타나지 않은 경우 PC 호스트를 확인해 주세요.');
-      }
+      cancelSavePc();
+      alert('PC에서 본인 확인 응답 시간이 초과되었습니다.\nPC 화면에 확인 창이 나타나지 않은 경우 PC 호스트를 확인해 주세요.');
     }, 65000);
 
     vibrate(30);
-    sendPayload('request_save_pc', {
-      device_id: devId,
-      device_name: devName
-    });
   }
 
   function cancelSavePc() {
-    if (savePcTimeoutTimer) clearTimeout(savePcTimeoutTimer);
-    if (savePcModal) {
-      savePcModal.classList.add('hidden');
-    }
+    // Closes the confirmation window on the PC, or it would keep blocking input
+    if (pendingSaveSocket) sendPayload('cancel_save_pc');
+    closeSavePcModal();
     // Resume screen mirroring
-    if (liveScreenImg && isScreenMirrorOn) {
-      restartScreenStream();
-    }
+    restartScreenStream();
   }
 
   function handleSavePcSuccess(payload) {
-    if (savePcTimeoutTimer) clearTimeout(savePcTimeoutTimer);
-    if (savePcModal) {
-      savePcModal.classList.add('hidden');
+    if (!payload.token) {
+      handleSavePcRejected();
+      return;
     }
+    closeSavePcModal();
 
     // Resume screen streaming
-    if (liveScreenImg && isScreenMirrorOn) {
-      restartScreenStream();
-    }
+    restartScreenStream();
 
-    const token = payload.token;
-    const pcId = payload.pc_id || currentId;
     const pcName = payload.pc_name || '내 컴퓨터';
+    const { host, proto } = getServerAddress();
 
-    currentAuthToken = token;
+    currentAuthToken = payload.token;
 
     savePcRecord({
-      id: pcId,
+      id: payload.pc_id || currentId,
       name: pcName,
-      token: token,
-      host: serverHost || location.host || '',
-      proto: serverProtocol || location.protocol || 'http:',
+      token: payload.token,
+      host,
+      proto,
+      lan: '',
+      tunnel: '',
+      proven: !!streamToken,   // registered by a PC program that has the login without sending the token
       savedAt: Date.now()
     });
+    sessionRecordToken = payload.token;
+    handleHostAddresses(hostAddresses);
 
     updateSavePcButtonUI();
     vibrate([50, 100, 50]);
@@ -1465,15 +2170,10 @@
   }
 
   function handleSavePcRejected(reason) {
-    if (savePcTimeoutTimer) clearTimeout(savePcTimeoutTimer);
-    if (savePcModal) {
-      savePcModal.classList.add('hidden');
-    }
+    closeSavePcModal();
 
     // Resume screen streaming
-    if (liveScreenImg && isScreenMirrorOn) {
-      restartScreenStream();
-    }
+    restartScreenStream();
 
     vibrate([40, 80, 40]);
     alert(reason || 'PC에서 컴퓨터 등록 승인이 거부되었습니다.');
@@ -1514,12 +2214,23 @@
       btnToggleDrag.classList.remove('active');
       radialBtnDrag.classList.remove('active');
       dragStatusBadge.textContent = 'OFF';
-      if (isDraggingNow) {
-        sendPayload('mouse_click', { button: 'left', action: 'up' });
-        isDraggingNow = false;
-      }
+      releaseDragButton();
       vibrate(15);
     }
+  }
+
+  function releaseDragButton() {
+    if (!isDraggingNow) return;
+    sendPayload('mouse_click', { button: dragButton, action: 'up' });
+    isDraggingNow = false;
+  }
+
+  // The phone is about to lose the touches or the connection: nothing may stay pressed on the PC
+  function releaseAllInputs() {
+    releaseDragButton();
+    gesture.isCancelled = true;
+    isKbDragging = false;
+    releaseAllKeyboardKeys();
   }
 
   btnToggleLClick.addEventListener('click', () => setClickMode('left'));
@@ -1576,11 +2287,7 @@
     if (isZoomMode) {
       toggleZoomBtn.classList.add('active');
       // Release any active mouse drag immediately so it doesn't get stuck down on the PC
-      if (isDraggingNow) {
-        const activeBtn = clickMode === 'right' ? 'right' : (clickMode || 'left');
-        sendPayload('mouse_click', { button: activeBtn, action: 'up' });
-        isDraggingNow = false;
-      }
+      releaseDragButton();
     } else {
       toggleZoomBtn.classList.remove('active');
     }
@@ -1603,8 +2310,9 @@
         zoomWrapper.style.transform = 'none';
         zoomWrapper.style.transformOrigin = 'center center';
       } else {
-        const maxPanX = (zoomLevel - 1) * 50;
-        const maxPanY = (zoomLevel - 1) * 50;
+        // translate() is applied before scale(), so its percentage grows with the zoom level
+        const maxPanX = 50 * (zoomLevel - 1) / zoomLevel;
+        const maxPanY = maxPanX;
         zoomPanX = Math.max(-maxPanX, Math.min(maxPanX, zoomPanX));
         zoomPanY = Math.max(-maxPanY, Math.min(maxPanY, zoomPanY));
         zoomWrapper.style.transformOrigin = '50% 50%';
@@ -1623,6 +2331,10 @@
       indicator.addEventListener('click', (e) => {
         e.stopPropagation();
         resetZoom();
+      });
+      // A tap on the badge must not click on the PC as well
+      ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach((evt) => {
+        indicator.addEventListener(evt, (e) => e.stopPropagation(), { passive: true });
       });
       touchpad.appendChild(indicator);
     }
@@ -1657,7 +2369,8 @@
   // Touchpad Mouse Controller (Direct Touch + Trackpad + Configurable Sensitivity)
   // --------------------------------------------------------------------------
   function getNormalizedCoords(clientX, clientY) {
-    if (!liveScreenImg || liveScreenImg.clientWidth === 0) return null;
+    // Until the first frame arrives the image is an empty 1x1 picture
+    if (!liveScreenImg || liveScreenImg.clientWidth === 0 || liveScreenImg.naturalWidth <= 1) return null;
     const rect = liveScreenImg.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
 
@@ -1668,9 +2381,18 @@
     return { rx, ry };
   }
 
+  // The black bars beside the picture belong to no point on the PC screen
+  function isOnPicture(clientX, clientY) {
+    const margin = 20; // keeps the screen edges easy to reach
+    const rect = liveScreenImg.getBoundingClientRect();
+    return clientX >= rect.left - margin && clientX <= rect.right + margin
+      && clientY >= rect.top - margin && clientY <= rect.bottom + margin;
+  }
+
   function showRipple(x, y) {
-    touchRipple.style.left = `${x}px`;
-    touchRipple.style.top = `${y}px`;
+    const rect = touchpad.getBoundingClientRect();
+    touchRipple.style.left = `${x - rect.left}px`;
+    touchRipple.style.top = `${y - rect.top}px`;
     touchRipple.classList.remove('hidden');
     touchRipple.classList.add('animate');
     setTimeout(() => {
@@ -1702,10 +2424,55 @@
   let activeTouchpadId = null;
   let touchpadTouchCount = 0;
 
+  const TAP_MOVE_LIMIT = 12;      // px a finger may drift during a tap
+  const DOUBLE_TAP_GAP_MS = 300;
+  const DOUBLE_TAP_DISTANCE = 30; // px
+
+  function createGesture() {
+    return {
+      startTime: Date.now(),
+      starts: new Map(),    // touch id -> position where the finger landed
+      maxTouches: 0,
+      hasMoved: false,
+      isCancelled: false,
+      isIgnored: false,     // started outside the PC picture
+      isSecondTap: false,
+      hasPressed: false     // already sent a button down (drag or R mode)
+    };
+  }
+
+  function trackGestureStart(e, screenTouches) {
+    const isNew = screenTouches.every((t) => findTouchById(e.changedTouches, t.identifier));
+    if (isNew) gesture = createGesture();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      gesture.starts.set(t.identifier, { x: t.clientX, y: t.clientY });
+    }
+    gesture.maxTouches = Math.max(gesture.maxTouches, screenTouches.length);
+    return isNew;
+  }
+
+  function trackGestureMove(screenTouches) {
+    if (gesture.hasMoved) return;
+    gesture.hasMoved = screenTouches.some((t) => {
+      const start = gesture.starts.get(t.identifier);
+      return start && (Math.abs(t.clientX - start.x) > TAP_MOVE_LIMIT || Math.abs(t.clientY - start.y) > TAP_MOVE_LIMIT);
+    });
+    if (gesture.hasMoved) hideTouchpadHint();
+  }
+
+  // Number of fingers of a finished tap, 0 when it was no tap
+  function getTapFingers() {
+    const limit = gesture.maxTouches === 1 ? 280 : 500; // several fingers never land and lift together
+    const isTap = !gesture.hasMoved && !gesture.isCancelled && Date.now() - gesture.startTime < limit;
+    return isTap ? gesture.maxTouches : 0;
+  }
+
   touchpad.addEventListener('touchstart', (e) => {
     hideTouchpadHint();
     const screenTouches = getTouchpadTouches(e);
     touchpadTouchCount = screenTouches.length;
+    const isNewGesture = trackGestureStart(e, screenTouches);
 
     // =========================================================================
     // 1. ZOOM MODE (화면 확대 켜짐): 마우스 조작(이동, 클릭, 드래그) 100% 완전 차단
@@ -1718,28 +2485,10 @@
         return;
       }
 
-      // 1 finger in Zoom Mode: Double-tap to zoom or drag to pan view
+      // 1 finger in Zoom Mode: drag to pan view (double-tap zoom is handled when the finger lifts)
       if (touchpadTouchCount === 1) {
         const touch = screenTouches[0];
         activeTouchpadId = touch.identifier;
-
-        // Double-tap zoom when in zoom mode
-        const now = Date.now();
-        if (now - lastZoomDoubleTap < 300) {
-          if (zoomLevel <= 1.01) {
-            zoomLevel = 2.0;
-            const vpRect = screenViewport.getBoundingClientRect();
-            zoomPanX = ((touch.clientX - vpRect.left) / vpRect.width - 0.5) * 50;
-            zoomPanY = ((touch.clientY - vpRect.top) / vpRect.height - 0.5) * 50;
-            applyZoomTransform();
-          } else {
-            resetZoom();
-          }
-          lastZoomDoubleTap = 0;
-          isPanning = false;
-          return;
-        }
-        lastZoomDoubleTap = now;
 
         // Start 1-finger panning (view navigation)
         isPanning = true;
@@ -1757,38 +2506,32 @@
     // =========================================================================
     // 2. NORMAL MODE: 마우스 조작 (확대 모드가 꺼져있을 때만 동작)
     // =========================================================================
-    // 3 fingers on screen mirror = middle click
-    if (touchpadTouchCount === 3) {
-      activeTouchpadId = null;
-      sendPayload('mouse_click', { button: 'middle', action: 'click' });
-      vibrate(25);
-      return;
-    }
+    // Further fingers: a 2-finger tap (right click) or 3-finger tap (middle click) is decided when they lift
+    if (!isNewGesture || touchpadTouchCount === 0) return;
 
-    // 2 fingers on screen mirror = right click
-    if (touchpadTouchCount === 2) {
-      activeTouchpadId = null;
-      sendPayload('mouse_click', { button: 'right', action: 'click' });
-      vibrate(25);
-      return;
-    }
-
-    if (touchpadTouchCount !== 1) return;
-
-    // Exactly 1 finger on touchpad (completely independent of keyboard touches!)
+    // First finger on touchpad (completely independent of keyboard touches!)
     const touch = screenTouches[0];
     activeTouchpadId = touch.identifier;
-    touchStartX = touch.clientX;
-    touchStartY = touch.clientY;
     lastTouchX = touch.clientX;
     lastTouchY = touch.clientY;
-    touchStartTime = Date.now();
-    hasMoved = false;
+    moveRemainderX = 0;
+    moveRemainderY = 0;
+
+    const isDirect = touchMode === 'direct' && isScreenMirrorOn;
+    gesture.isSecondTap = Date.now() - lastTapTime < DOUBLE_TAP_GAP_MS
+      && (!isDirect || Math.hypot(touch.clientX - lastTapX, touch.clientY - lastTapY) < DOUBLE_TAP_DISTANCE);
 
     // Direct touch mode: move cursor immediately to touched position
-    if (touchMode === 'direct' && isScreenMirrorOn) {
+    if (isDirect) {
       const coords = getNormalizedCoords(touch.clientX, touch.clientY);
-      if (coords) {
+      const isValid = !!coords && isOnPicture(touch.clientX, touch.clientY);
+      // R mode moves the mouse relatively, so its drags may start anywhere
+      if (!isValid && clickMode !== 'right') {
+        gesture.isIgnored = true;
+        return;
+      }
+      // The second tap of a double click stays on the spot of the first one
+      if (isValid && !gesture.isSecondTap) {
         sendPayload('mouse_move_abs', coords);
       }
     }
@@ -1796,10 +2539,11 @@
     // RIGHT-CLICK DRAG or DRAG MODE:
     // If Right-Click is active (clickMode === 'right') OR dragMode is ON:
     // Immediately press down the active button so dragging rotates 3D camera or drags!
-    if (clickMode === 'right' || dragMode) {
-      const activeBtn = clickMode === 'right' ? 'right' : (clickMode || 'left');
-      sendPayload('mouse_click', { button: activeBtn, action: 'down' });
+    if (touchpadTouchCount === 1 && (clickMode === 'right' || dragMode)) {
+      dragButton = clickMode;
+      sendPayload('mouse_click', { button: dragButton, action: 'down' });
       isDraggingNow = true;
+      gesture.hasPressed = true;
       vibrate(20);
     }
 
@@ -1809,6 +2553,7 @@
   touchpad.addEventListener('touchmove', (e) => {
     const screenTouches = getTouchpadTouches(e);
     touchpadTouchCount = screenTouches.length;
+    trackGestureMove(screenTouches);
 
     // =========================================================================
     // 1. ZOOM MODE: 마우스 이동 완전 차단 (핀치 줌 및 화면 이동만)
@@ -1847,34 +2592,40 @@
     // =========================================================================
     // 2. NORMAL MODE: 마우스 이동
     // =========================================================================
-    if (touchpadTouchCount !== 1) return;
     e.preventDefault();
+    if (gesture.isIgnored) return;
+    // After a second finger only a drag that is already running goes on
+    if (gesture.maxTouches > 1 && !isDraggingNow) return;
 
-    let touch = findTouchById(screenTouches, activeTouchpadId);
-    if (!touch) {
-      touch = screenTouches[0];
-      activeTouchpadId = touch.identifier;
-    }
+    const touch = findTouchById(screenTouches, activeTouchpadId);
+    if (!touch) return;
 
     const dx = touch.clientX - lastTouchX;
     const dy = touch.clientY - lastTouchY;
+    lastTouchX = touch.clientX;
+    lastTouchY = touch.clientY;
 
-    if (Math.abs(touch.clientX - touchStartX) > 12 || Math.abs(touch.clientY - touchStartY) > 12) {
-      hasMoved = true;
-      hideTouchpadHint();
-    }
+    // Finger jitter must not move the cursor between the two clicks of a double tap
+    if (gesture.isSecondTap && !gesture.hasMoved) return;
 
-    // In Right-Click mode (e.g. 3D camera rotation) or Trackpad mode:
+    // In Right-Click mode (e.g. 3D camera rotation) or Trackpad mode, and when no picture is shown:
     // ALWAYS send relative mouse_move { dx, dy } with sensitivity!
-    if (clickMode === 'right' || touchMode !== 'direct') {
+    if (clickMode === 'right' || touchMode !== 'direct' || !isScreenMirrorOn) {
       const dist = Math.hypot(dx, dy);
       let accel = 1.0;
       if (dist > 8) {
         accel = Math.min(2.4, 1.0 + (dist - 8) * 0.04);
       }
-      const moveX = dx * accel * trackpadSensitivity;
-      const moveY = dy * accel * trackpadSensitivity;
-      sendPayload('mouse_move', { dx: moveX, dy: moveY });
+      // The PC moves by whole pixels, so carry the fraction over to the next event
+      moveRemainderX += dx * accel * trackpadSensitivity;
+      moveRemainderY += dy * accel * trackpadSensitivity;
+      const moveX = Math.trunc(moveRemainderX);
+      const moveY = Math.trunc(moveRemainderY);
+      if (moveX || moveY) {
+        sendPayload('mouse_move', { dx: moveX, dy: moveY });
+        moveRemainderX -= moveX;
+        moveRemainderY -= moveY;
+      }
     } else {
       // Pure direct touch mode with left click
       const coords = getNormalizedCoords(touch.clientX, touch.clientY);
@@ -1882,14 +2633,12 @@
         sendPayload('mouse_move_abs', coords);
       }
     }
-
-    lastTouchX = touch.clientX;
-    lastTouchY = touch.clientY;
   }, { passive: false });
 
   function handleTouchpadTouchEnd(e) {
     const screenTouches = getTouchpadTouches(e);
     touchpadTouchCount = screenTouches.length;
+    if (e.type === 'touchcancel') gesture.isCancelled = true;
 
     // =========================================================================
     // 1. ZOOM MODE: 마우스 클릭 완전 차단
@@ -1899,6 +2648,7 @@
       lastPinchDist = 0;
       if (screenTouches.length === 0) {
         activeTouchpadId = null;
+        handleZoomTap(e.changedTouches[0]);
       }
       return; // DO NOT SEND ANY MOUSE CLICKS IN ZOOM MODE!
     }
@@ -1906,51 +2656,59 @@
     // =========================================================================
     // 2. NORMAL MODE: 마우스 클릭 / 드래그 해제
     // =========================================================================
-    const now = Date.now();
-    const duration = now - touchStartTime;
-
-    let endedTrackedTouch = false;
-    if (activeTouchpadId !== null && e.changedTouches) {
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        if (e.changedTouches[i].identifier === activeTouchpadId) {
-          endedTrackedTouch = true;
-          break;
-        }
-      }
-    } else {
-      endedTrackedTouch = true;
-    }
-
     // Release mouse button if dragging was active (Right-click drag or dragMode)
-    if (isDraggingNow) {
-      const activeBtn = clickMode === 'right' ? 'right' : (clickMode || 'left');
-      sendPayload('mouse_click', { button: activeBtn, action: 'up' });
-      isDraggingNow = false;
-      if (screenTouches.length === 0) activeTouchpadId = null;
+    if (gesture.isCancelled || screenTouches.length === 0 || findTouchById(e.changedTouches, activeTouchpadId)) {
+      releaseDragButton();
+    }
+    if (screenTouches.length > 0) return;
+    activeTouchpadId = null;
+
+    const isSecondTap = gesture.isSecondTap;
+    lastTapTime = 0;
+    if (gesture.isIgnored || gesture.hasPressed) return;
+
+    const fingers = getTapFingers();
+    if (fingers === 1) {
+      // Windows turns the second click into a double click
+      sendPayload('mouse_click', { button: 'left', action: 'click' });
+      if (isSecondTap) {
+        vibrate([20, 40, 20]);
+      } else {
+        vibrate(20);
+        const start = [...gesture.starts.values()][0];
+        lastTapTime = Date.now();
+        lastTapX = start.x;
+        lastTapY = start.y;
+      }
+    } else if (fingers === 2) {
+      sendPayload('mouse_click', { button: 'right', action: 'click' });
+      vibrate(25);
+    } else if (fingers === 3) {
+      sendPayload('mouse_click', { button: 'middle', action: 'click' });
+      vibrate(25);
+    }
+  }
+
+  // Double-tap in Zoom Mode: 2x at the tapped point, or back to 1x
+  function handleZoomTap(touch) {
+    const now = Date.now();
+    if (getTapFingers() !== 1) {
+      lastZoomTapTime = 0;
       return;
     }
-
-    // Quick tap left-click
-    if (duration < 280 && endedTrackedTouch && screenTouches.length === 0) {
-      const timeSinceLastTap = now - lastTapTime;
-
-      if (timeSinceLastTap > 0 && timeSinceLastTap < 300) {
-        sendPayload('mouse_click', { button: 'left', action: 'double' });
-        vibrate([20, 40, 20]);
-        lastTapTime = 0;
-      } else {
-        sendPayload('mouse_click', { button: clickMode, action: 'click' });
-        vibrate(20);
-        lastTapTime = now;
-      }
+    if (now - lastZoomTapTime >= DOUBLE_TAP_GAP_MS) {
+      lastZoomTapTime = now;
+      return;
     }
-
-    if (screenTouches.length === 0) {
-      activeTouchpadId = null;
-    } else if (endedTrackedTouch) {
-      activeTouchpadId = screenTouches[0].identifier;
-      lastTouchX = screenTouches[0].clientX;
-      lastTouchY = screenTouches[0].clientY;
+    lastZoomTapTime = 0;
+    if (zoomLevel <= 1.01) {
+      zoomLevel = 2.0;
+      const vpRect = screenViewport.getBoundingClientRect();
+      zoomPanX = ((touch.clientX - vpRect.left) / vpRect.width - 0.5) * 50;
+      zoomPanY = ((touch.clientY - vpRect.top) / vpRect.height - 0.5) * 50;
+      applyZoomTransform();
+    } else {
+      resetZoom();
     }
   }
 
@@ -2016,14 +2774,20 @@
   }
 
   function releaseAllKeyboardKeys() {
+    activeKeyTouches.forEach((entry) => {
+      stopKeyRepeat(entry);
+      if (entry.isMouseBtn) sendPayload('mouse_click', { button: entry.mouseBtn, action: 'up' });
+    });
     activeKeyTouches.clear();
     latchedKeys.clear();
     isShiftHolding = false;
+    isShiftActive = false;
     if (shiftHoldTimer) clearTimeout(shiftHoldTimer);
     sendPayload('release_all_keys');
     document.querySelectorAll('.key-btn').forEach((b) => {
-      b.classList.remove('pressed', 'latched');
+      b.classList.remove('pressed', 'latched', 'active');
     });
+    updateQwertyLabels();
   }
 
   closeKbBtn.addEventListener('click', () => toggleKeyboard(false));
@@ -2126,20 +2890,15 @@
     floatingKb.style.margin = '0';
   }, { passive: true });
 
-  window.addEventListener('touchend', (e) => {
-    if (!isKbDragging) return;
-    if (activeKbDragTouchId !== null && e.changedTouches) {
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        if (e.changedTouches[i].identifier === activeKbDragTouchId) {
-          isKbDragging = false;
-          activeKbDragTouchId = null;
-          break;
-        }
+  // On the handle itself, because the keyboard window stops these events from reaching window
+  ['touchend', 'touchcancel'].forEach((evt) => {
+    kbDragHandle.addEventListener(evt, (e) => {
+      if (findTouchById(e.changedTouches, activeKbDragTouchId)) {
+        isKbDragging = false;
+        activeKbDragTouchId = null;
       }
-    } else {
-      isKbDragging = false;
-    }
-  }, { passive: true });
+    }, { passive: true });
+  });
 
   ['touchstart', 'touchend', 'touchcancel'].forEach((evt) => {
     floatingKb.addEventListener(evt, (e) => {
@@ -2150,10 +2909,12 @@
 
   function submitTextInput() {
     const text = pcTextInput.value;
-    if (text) {
-      sendPayload('text_input', { text });
+    if (!text) return;
+    if (sendPayload('text_input', { text })) {
       pcTextInput.value = '';
       vibrate(20);
+    } else {
+      showNotice('PC와 다시 연결 중이라 전송하지 못했습니다. 잠시 후 [전송]을 다시 눌러주세요.');
     }
   }
 
@@ -2180,6 +2941,22 @@
     return ['ctrl', 'alt', 'shift', 'win'].includes(k.toLowerCase());
   }
 
+  // The PC does not repeat injected keys by itself, so holding ⌫ or an arrow key repeats from here
+  const KEY_REPEAT_DELAY_MS = 400;
+  const KEY_REPEAT_INTERVAL_MS = 40;
+
+  function startKeyRepeat(entry) {
+    if (isModifierKey(entry.key) || entry.key === 'volumemute') return;
+    entry.repeatTimer = setTimeout(() => {
+      entry.repeatTimer = setInterval(() => sendPayload('key_down', { key: entry.key }), KEY_REPEAT_INTERVAL_MS);
+    }, KEY_REPEAT_DELAY_MS);
+  }
+
+  function stopKeyRepeat(entry) {
+    clearTimeout(entry.repeatTimer);
+    clearInterval(entry.repeatTimer);
+  }
+
   function handleShiftTouchStart(btn) {
     shiftTouchStartTime = Date.now();
     isShiftHolding = false;
@@ -2198,7 +2975,7 @@
     }, 280);
   }
 
-  function handleShiftTouchEnd(btn) {
+  function handleShiftTouchEnd(btn, isCancelled) {
     if (shiftHoldTimer) clearTimeout(shiftHoldTimer);
     const duration = Date.now() - shiftTouchStartTime;
 
@@ -2210,7 +2987,7 @@
       sendPayload('key_up', { key: 'shift' });
       updateQwertyLabels();
       vibrate(15);
-    } else if (duration < 280) {
+    } else if (duration < 280 && !isCancelled) {
       // Short press: TOGGLE Shift!
       isShiftActive = !isShiftActive;
       if (isShiftActive) {
@@ -2232,7 +3009,8 @@
   function handleKeyTouchStart(e, btn) {
     e.preventDefault();
     e.stopPropagation();
-    const touch = e.changedTouches ? e.changedTouches[0] : e;
+    // Two keys pressed in the same moment arrive as one event per key, each listing both fingers
+    const touch = e.changedTouches ? Array.from(e.changedTouches).find((t) => btn.contains(t.target)) || e.changedTouches[0] : e;
     const touchId = touch.identifier !== undefined ? touch.identifier : 'mouse';
 
     // Dedicated mouse action key on game keyboard (L-Click / R-Click)
@@ -2246,7 +3024,7 @@
     }
 
     // Special Shift handling (Short tap = Toggle, Long press = Hold)
-    if (btn.id === 'qwerty-shift-btn' || btn.dataset.key === 'shift') {
+    if (btn.id === 'qwerty-shift-btn') {
       handleShiftTouchStart(btn);
       activeKeyTouches.set(touchId, { key: 'shift', btn, isShiftBtn: true });
       return;
@@ -2300,7 +3078,9 @@
     // Normal multi-touch press: send key_down and register finger
     btn.classList.add('pressed');
     sendPayload('key_down', { key });
-    activeKeyTouches.set(touchId, { key, btn });
+    const entry = { key, btn };
+    activeKeyTouches.set(touchId, entry);
+    startKeyRepeat(entry);
 
     // Auto-release Shift toggle after typing a letter if NOT holding Shift
     if (keyInfo.type === 'qkey' && isShiftActive && !isShiftHolding) {
@@ -2311,39 +3091,35 @@
     }
   }
 
-  function handleKeyTouchEnd(e, btn) {
+  function handleKeyTouchEnd(e) {
     e.preventDefault();
     e.stopPropagation();
-    const touch = e.changedTouches ? e.changedTouches[0] : e;
-    const touchId = touch.identifier !== undefined ? touch.identifier : 'mouse';
+    // When Android cancels a multi-finger touch, one event lists all fingers
+    const touchIds = e.changedTouches ? Array.from(e.changedTouches, (t) => t.identifier) : ['mouse'];
 
-    if (activeKeyTouches.has(touchId)) {
+    touchIds.forEach((touchId) => {
       const entry = activeKeyTouches.get(touchId);
+      if (!entry) return;
       activeKeyTouches.delete(touchId);
+      stopKeyRepeat(entry);
 
       if (entry.isMouseBtn) {
         sendPayload('mouse_click', { button: entry.mouseBtn, action: 'up' });
         entry.btn.classList.remove('pressed');
-        return;
-      }
-
-      if (entry.isShiftBtn) {
-        handleShiftTouchEnd(btn);
-        return;
-      }
-
-      if (!latchedKeys.has(entry.key)) {
+      } else if (entry.isShiftBtn) {
+        handleShiftTouchEnd(entry.btn, e.type === 'touchcancel');
+      } else if (!latchedKeys.has(entry.key)) {
         sendPayload('key_up', { key: entry.key });
         entry.btn.classList.remove('pressed');
       }
-    }
+    });
   }
 
   function setupKeyMultiTouch(btn) {
     btn.addEventListener('touchstart', (e) => handleKeyTouchStart(e, btn), { passive: false });
     btn.addEventListener('touchmove', (e) => { e.preventDefault(); e.stopPropagation(); }, { passive: false });
-    btn.addEventListener('touchend', (e) => handleKeyTouchEnd(e, btn), { passive: false });
-    btn.addEventListener('touchcancel', (e) => handleKeyTouchEnd(e, btn), { passive: false });
+    btn.addEventListener('touchend', handleKeyTouchEnd, { passive: false });
+    btn.addEventListener('touchcancel', handleKeyTouchEnd, { passive: false });
 
     // Pointer/Mouse support
     btn.addEventListener('mousedown', (e) => {
@@ -2352,11 +3128,11 @@
     });
     btn.addEventListener('mouseup', (e) => {
       if ('ontouchstart' in window) return;
-      handleKeyTouchEnd(e, btn);
+      handleKeyTouchEnd(e);
     });
     btn.addEventListener('mouseleave', (e) => {
       if ('ontouchstart' in window) return;
-      handleKeyTouchEnd(e, btn);
+      handleKeyTouchEnd(e);
     });
   }
 
@@ -2384,6 +3160,7 @@
   });
 
   function switchKbMode(mode) {
+    releaseAllKeyboardKeys(); // a key of the hidden layout could not be released any more
     kbMode = mode || 'game';
     document.querySelectorAll('.kb-tab').forEach((t) => t.classList.remove('active'));
     document.querySelector(`.kb-tab[data-kb-mode="${kbMode}"]`)?.classList.add('active');
@@ -2409,6 +3186,7 @@
   function openSettings() {
     settingsModal.classList.remove('hidden');
     if (settingsKbLayout) settingsKbLayout.value = kbMode;
+    if (settingsOrientation) settingsOrientation.value = storageGet('phonepc_orientation') === 'portrait' ? 'portrait' : 'landscape';
     if (settingsKbScale && kbScaleSlider) {
       settingsKbScale.value = kbScaleSlider.value;
       if (settingsKbScaleVal) settingsKbScaleVal.textContent = `${Math.round(kbScaleSlider.value * 100)}%`;
@@ -2426,6 +3204,7 @@
     if (settingsKbOpacity) settingsKbOpacity.value = keyboardOpacity;
     if (kbOpacityVal) kbOpacityVal.textContent = `${Math.round(keyboardOpacity * 100)}%`;
 
+    editedShortcuts = customShortcuts.map((sc) => ({ ...sc }));
     renderShortcutEditor();
     checkAppVersion();
   }
@@ -2442,9 +3221,12 @@
     });
   }
 
+  // Copy that the settings panel works on until [설정 저장]
+  let editedShortcuts = [];
+
   function renderShortcutEditor() {
     shortcutEditorList.innerHTML = '';
-    customShortcuts.forEach((sc, idx) => {
+    editedShortcuts.forEach((sc, idx) => {
       const item = document.createElement('div');
       item.className = 'shortcut-edit-item';
 
@@ -2453,18 +3235,20 @@
       labelInput.value = sc.label;
       labelInput.placeholder = '표시 이름';
       labelInput.dataset.idx = idx;
+      labelInput.addEventListener('input', () => { sc.label = labelInput.value; });
 
       const hotkeyInput = document.createElement('input');
       hotkeyInput.type = 'text';
       hotkeyInput.value = sc.hotkey;
       hotkeyInput.placeholder = '예: ctrl+c';
       hotkeyInput.dataset.idx = idx;
+      hotkeyInput.addEventListener('input', () => { sc.hotkey = hotkeyInput.value; });
 
       const removeBtn = document.createElement('button');
       removeBtn.className = 'btn-remove-shortcut';
       removeBtn.textContent = '✕';
       removeBtn.addEventListener('click', () => {
-        customShortcuts.splice(idx, 1);
+        editedShortcuts.splice(idx, 1);
         renderShortcutEditor();
       });
 
@@ -2502,12 +3286,8 @@
 
     switchKbMode(settingsKbLayout.value);
 
-    const orientation = settingsOrientation.value;
-    try {
-      if (screen.orientation && screen.orientation.lock) {
-        screen.orientation.lock(orientation).catch(() => {});
-      }
-    } catch (e) {}
+    storageSet('phonepc_orientation', settingsOrientation.value);
+    applyControllerOrientation();
 
     rebuildCustomShortcuts();
     closeSettings();
@@ -2586,7 +3366,7 @@
   closeSettingsBtn.addEventListener('click', closeSettings);
   document.querySelector('.settings-overlay')?.addEventListener('click', closeSettings);
   btnAddShortcut.addEventListener('click', () => {
-    customShortcuts.push({ label: '', hotkey: '' });
+    editedShortcuts.push({ label: '', hotkey: '' });
     renderShortcutEditor();
   });
   btnSaveSettings.addEventListener('click', saveSettings);
@@ -2595,8 +3375,8 @@
   // Rotatable Radial Orbital Menu (Drag to rotate 360° smoothly!)
   // --------------------------------------------------------------------------
   const RADIAL_RADIUS = 96; // px distance from center FAB
-  // 5 orbital items spread across comfortable arc
-  const radialBaseAngles = [-90, -50, -10, 30, 70]; // degrees
+  // 5 orbital items on an arc that stays above the bottom edge of a landscape screen
+  const radialBaseAngles = [-104, -75, -46, -17, 12]; // degrees
   const radialItemButtons = [
     radialBtnDrag,
     radialBtnScroll,
@@ -2757,7 +3537,8 @@
   // --------------------------------------------------------------------------
   // App Version & 1-Tap Update System (Android APK & Web PWA)
   // --------------------------------------------------------------------------
-  let latestApkUrl = 'https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest/download/PhonePC_Remote_v2.2.0.apk';
+  let latestRelease = null;       // { version, apkUrl, checkedAt }
+  let dismissedUpdateVersion = '';
 
   function compareVersions(v1, v2) {
     if (!v1 || !v2) return 0;
@@ -2773,135 +3554,91 @@
     return 0;
   }
 
+  // GitHub allows only 60 anonymous requests per hour, and the version is checked after every login
+  async function fetchLatestRelease() {
+    if (latestRelease && Date.now() - latestRelease.checkedAt < 10 * 60 * 1000) return latestRelease;
+    const res = await fetch('https://api.github.com/repos/TM-TOMATO/PhonePC-Remote/releases/latest', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`GitHub API ${res.status}`);
+    const data = await res.json();
+    const apkAsset = (data.assets || []).find((a) => a.name && a.name.endsWith('.apk'));
+    latestRelease = {
+      version: (data.tag_name || '').replace(/^v/, ''),
+      apkUrl: (apkAsset && apkAsset.browser_download_url) || '',
+      checkedAt: Date.now()
+    };
+    return latestRelease;
+  }
+
+  // Returns true when an update can be installed, false when there is none, null when the check failed
   async function checkAppVersion() {
+    const currentVer = isNativeApp && window.AndroidBridge.getAppVersionName ? window.AndroidBridge.getAppVersionName() : APP_VERSION;
+
+    // Display current version
+    if (authAppVersion) {
+      authAppVersion.textContent = `PhonePC Remote v${currentVer}${isNativeApp ? ' (Android App)' : ' (Web)'}`;
+    }
+    if (appCurrentVersion) {
+      appCurrentVersion.textContent = `현재 버전: v${currentVer}${isNativeApp ? ' (Android)' : ''}`;
+    }
+
+    let latestVersion = '';
     try {
-      let serverVersion = APP_VERSION;
-      let serverBuild = 0;
-      let foundUrl = '';
-
-      // 1. Check PC Host if host is known
-      const targetHost = serverHost || (location.host && !location.host.includes('localhost') ? location.host : '');
-      if (targetHost) {
-        const proto = (serverProtocol === 'https:' || location.protocol === 'https:') ? 'https:' : 'http:';
-        try {
-          const res = await fetch(`${proto}//${targetHost}/api/version?t=${Date.now()}`, { cache: 'no-store' });
-          if (res.ok) {
-            const data = await res.json();
-            serverVersion = data.version || serverVersion;
-            serverBuild = data.build_time || 0;
-            foundUrl = `${proto}//${targetHost}/download/apk`;
-          }
-        } catch (e) {}
-      }
-
-      // 2. Check Saved PCs if not found yet
-      if (!foundUrl) {
-        const savedList = getSavedPcs();
-        for (const sp of savedList) {
-          if (sp.host) {
-            const spProto = (sp.host.includes('trycloudflare.com') || sp.host.includes('https')) ? 'https:' : 'http:';
-            try {
-              const res = await fetch(`${spProto}//${sp.host}/api/version?t=${Date.now()}`, { cache: 'no-store' });
-              if (res.ok) {
-                const data = await res.json();
-                serverVersion = data.version || serverVersion;
-                serverBuild = data.build_time || 0;
-                foundUrl = `${spProto}//${sp.host}/download/apk`;
-                break;
-              }
-            } catch (e) {}
-          }
-        }
-      }
-
-      // 3. Check GitHub Releases API for latest APK release
-      try {
-        const ghRes = await fetch('https://api.github.com/repos/TM-TOMATO/PhonePC-Remote/releases/latest', { cache: 'no-store' });
-        if (ghRes.ok) {
-          const ghData = await ghRes.json();
-          const ghTag = (ghData.tag_name || '').replace(/^v/, '');
-          if (ghTag && compareVersions(ghTag, serverVersion) > 0) {
-            serverVersion = ghTag;
-          }
-          const apkAsset = (ghData.assets || []).find((a) => a.name && a.name.endsWith('.apk'));
-          if (apkAsset && apkAsset.browser_download_url) {
-            if (!foundUrl) foundUrl = apkAsset.browser_download_url;
-          }
-        }
-      } catch (e) {}
-
-      if (foundUrl) {
-        latestApkUrl = foundUrl;
-      }
-
-      // Display current version
-      const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.downloadAndInstallApk === 'function');
-      const currentVer = isNativeApp && window.AndroidBridge.getAppVersionName ? window.AndroidBridge.getAppVersionName() : APP_VERSION;
-
-      if (authAppVersion) {
-        authAppVersion.textContent = `PhonePC Remote v${currentVer}${isNativeApp ? ' (Android App)' : ' (Web)'}`;
-      }
-      if (appCurrentVersion) {
-        appCurrentVersion.textContent = `현재 버전: v${currentVer}${isNativeApp ? ' (Android)' : ''}`;
-      }
-
-      // Check if update is needed
-      const isNewerVer = compareVersions(serverVersion, currentVer) > 0;
-      const localBuild = parseInt(localStorage.getItem('phonepc_app_build') || '0', 10);
-      const isNewerBuild = localBuild > 0 && serverBuild > localBuild;
-
-      if (isNewerVer || isNewerBuild) {
-        if (appUpdateBadge) {
-          appUpdateBadge.textContent = `v${serverVersion} 업데이트 있음!`;
-          appUpdateBadge.style.background = '#0ea5e9';
-        }
-        if (btnAuthUpdate) {
-          btnAuthUpdate.textContent = `⚡ v${serverVersion} 앱 자동 업데이트!`;
-          btnAuthUpdate.style.borderColor = 'var(--accent-cyan)';
-          btnAuthUpdate.style.background = 'rgba(6, 182, 212, 0.28)';
-          btnAuthUpdate.style.color = '#ffffff';
-        }
-        if (updateToast) {
-          const toastText = updateToast.querySelector('.update-toast-text');
-          if (toastText) toastText.textContent = `⚡ 최신 버전(v${serverVersion})이 있습니다!`;
-          updateToast.classList.remove('hidden');
-        }
+      if (location.protocol === 'file:') {
+        // The app is updated from GitHub only. What a connected PC claims must not decide it.
+        const release = await fetchLatestRelease();
+        latestVersion = release.apkUrl ? release.version : currentVer;
       } else {
-        if (serverBuild > 0) {
-          localStorage.setItem('phonepc_app_build', String(serverBuild));
-        }
+        // A reload can only bring the files of the PC that serves this page
+        const res = await fetch(`/api/version?t=${Date.now()}`, { cache: 'no-store' });
+        latestVersion = (await res.json()).version;
       }
     } catch (e) {}
+    if (!latestVersion) return null;
+    if (compareVersions(latestVersion, currentVer) <= 0) return false;
+
+    if (appUpdateBadge) {
+      appUpdateBadge.textContent = `v${latestVersion} 업데이트 있음!`;
+      appUpdateBadge.style.background = '#0ea5e9';
+    }
+    if (btnAuthUpdate) {
+      btnAuthUpdate.textContent = `⚡ v${latestVersion} 앱 자동 업데이트!`;
+      btnAuthUpdate.style.borderColor = 'var(--accent-cyan)';
+      btnAuthUpdate.style.background = 'rgba(6, 182, 212, 0.28)';
+      btnAuthUpdate.style.color = '#ffffff';
+    }
+    if (updateToast && dismissedUpdateVersion !== latestVersion) {
+      const toastText = updateToast.querySelector('.update-toast-text');
+      if (toastText) toastText.textContent = `⚡ 최신 버전(v${latestVersion})이 있습니다!`;
+      updateToast.dataset.version = latestVersion;
+      updateToast.classList.remove('hidden');
+    }
+    return true;
+  }
+
+  function setUpdateButtonText(text) {
+    if (btnAuthUpdate) btnAuthUpdate.textContent = text;
+    if (btnCheckUpdate) btnCheckUpdate.textContent = text;
   }
 
   async function performAppUpdate() {
     vibrate([40, 60, 40]);
-    const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.downloadAndInstallApk === 'function');
-
-    if (btnAuthUpdate) btnAuthUpdate.textContent = '⏳ 업데이트 진행 중...';
-    if (btnCheckUpdate) btnCheckUpdate.textContent = '⏳ 업데이트 진행 중...';
-    if (btnToastUpdate) btnToastUpdate.textContent = '⏳ 다운로드 중...';
 
     // 1. If running inside native Android App -> Trigger native in-app APK download & system install!
     if (isNativeApp) {
-      let apkUrl = latestApkUrl;
-      if (!apkUrl) {
-        const targetHost = serverHost || location.host;
-        if (targetHost && !targetHost.includes('localhost') && !targetHost.includes('127.0.0.1')) {
-          const proto = (serverProtocol === 'https:' || location.protocol === 'https:') ? 'https:' : 'http:';
-          apkUrl = `${proto}//${targetHost}/download/apk`;
-        } else {
-          apkUrl = 'https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest/download/PhonePC_Remote_v2.2.0.apk';
-        }
+      setUpdateButtonText('⏳ 업데이트 확인 중...');
+      const hasUpdate = await checkAppVersion();
+      if (hasUpdate === false) {
+        setUpdateButtonText('✅ 최신 버전입니다');
+        return;
       }
-      console.log('[AppUpdate] Native Android APK download trigger:', apkUrl);
-      window.AndroidBridge.downloadAndInstallApk(apkUrl);
-      setTimeout(() => {
-        if (btnAuthUpdate) btnAuthUpdate.textContent = '📥 다운로드 완료 대기...';
-        if (btnCheckUpdate) btnCheckUpdate.textContent = '📥 다운로드 완료 대기...';
-      }, 1500);
+      // Without a known APK the native side opens the release page in the browser
+      window.AndroidBridge.downloadAndInstallApk(hasUpdate ? latestRelease.apkUrl : RELEASES_PAGE);
+      setUpdateButtonText(hasUpdate ? '📥 다운로드 완료 대기...' : '🔄 앱 업데이트');
       return;
     }
+
+    setUpdateButtonText('⏳ 업데이트 진행 중...');
+    if (btnToastUpdate) btnToastUpdate.textContent = '⏳ 업데이트 중...';
 
     // 2. If running in web browser / PWA:
     // Clear CacheStorage
@@ -2922,15 +3659,6 @@
       } catch (e) {}
     }
 
-    // Update build time in localStorage
-    try {
-      const res = await fetch('/api/version?t=' + Date.now(), { cache: 'no-store' });
-      const data = await res.json();
-      if (data.build_time) {
-        localStorage.setItem('phonepc_app_build', String(data.build_time));
-      }
-    } catch (e) {}
-
     // Force hard reload with unique timestamp
     setTimeout(() => {
       const bustUrl = window.location.origin + window.location.pathname + '?update=' + Date.now();
@@ -2950,17 +3678,23 @@
     btnToastUpdate.addEventListener('click', performAppUpdate);
   }
 
+  if (btnToastClose) {
+    btnToastClose.addEventListener('click', () => {
+      dismissedUpdateVersion = updateToast.dataset.version || '';
+      updateToast.classList.add('hidden');
+    });
+  }
+
   const btnAuthApk = document.getElementById('btn-auth-apk');
   if (btnAuthApk) {
     btnAuthApk.addEventListener('click', (e) => {
-      const isNativeApp = !!(window.AndroidBridge && typeof window.AndroidBridge.downloadAndInstallApk === 'function');
       if (isNativeApp) {
         e.preventDefault();
         vibrate(20);
         performAppUpdate();
       } else if (location.protocol === 'file:') {
         e.preventDefault();
-        window.open('https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest/download/PhonePC_Remote_v2.2.0.apk', '_blank');
+        window.open(RELEASES_PAGE, '_blank');
       }
     });
   }
