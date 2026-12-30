@@ -65,7 +65,7 @@ html, body {
   inset: 0;
   background: radial-gradient(circle at 50% 20%, #172554 0%, #0b0f19 80%);
   display: flex;
-  align-items: center;
+  align-items: flex-start; /* with 'center' the top of a card taller than the screen cannot be scrolled to */
   justify-content: center;
   padding: 20px;
   z-index: 1000;
@@ -73,6 +73,7 @@ html, body {
 }
 
 .auth-card {
+  margin: auto;
   width: 100%;
   max-width: 380px;
   background: rgba(17, 24, 39, 0.9);
@@ -881,7 +882,7 @@ html, body {
   font-size: 11px;
   font-weight: 700;
   z-index: 55;
-  pointer-events: auto;
+  pointer-events: none;
   cursor: pointer;
   user-select: none;
   opacity: 0;
@@ -899,6 +900,7 @@ html, body {
 
 #zoom-indicator.visible {
   opacity: 1;
+  pointer-events: auto;
 }
 
 /* --------------------------------------------------------------------------
@@ -1606,6 +1608,36 @@ html, body {
   transform: scale(0.95);
 }
 
+.btn-toast-close {
+  background: transparent;
+  color: #ffffff;
+  border: none;
+  padding: 6px 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* Short Notice */
+#app-notice {
+  position: absolute;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(245, 158, 11, 0.6);
+  color: #fde68a;
+  padding: 10px 16px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+  z-index: 3000;
+  pointer-events: none;
+}
+
 /* --------------------------------------------------------------------------
    Radial Orbital Floating Action Menu
    -------------------------------------------------------------------------- */
@@ -1710,46 +1742,30 @@ html, body {
   color: var(--text-muted);
 }
 
-/* Expanded orbital positions along an arc (6 items) */
+/* Expanded orbital items (updateRadialItemPositions() in app.js sets the positions) */
 #radial-items.open .radial-item {
   opacity: 1;
   pointer-events: auto;
 }
 
-/* Item 1: Top (Drag Toggle) */
 #radial-items.open #radial-btn-drag {
-  transform: translate(0px, -85px) scale(1);
   transition-delay: 0.02s;
 }
 
-/* Item 2: Up-Right (Scroll Wheel) */
 #radial-items.open #radial-btn-scroll {
-  transform: translate(55px, -65px) scale(1);
   transition-delay: 0.04s;
 }
 
-/* Item 3: Right (Keyboard Window) */
 #radial-items.open #radial-btn-kb {
-  transform: translate(85px, -15px) scale(1);
   transition-delay: 0.06s;
 }
 
-/* Item 4: Lower-Right (Right Click Toggle) */
-#radial-items.open #radial-btn-rclick {
-  transform: translate(80px, 40px) scale(1);
+#radial-items.open #radial-btn-save-pc {
   transition-delay: 0.08s;
 }
 
-/* Item 5: Bottom (Left Click Toggle) */
-#radial-items.open #radial-btn-lclick {
-  transform: translate(45px, 75px) scale(1);
-  transition-delay: 0.10s;
-}
-
-/* Item 6: Bottom-Left (Settings) */
 #radial-items.open #radial-btn-settings {
-  transform: translate(-10px, 85px) scale(1);
-  transition-delay: 0.12s;
+  transition-delay: 0.10s;
 }
 
 /* Active Highlight states on radial items */
@@ -2253,4 +2269,9 @@ html, body {
 .btn-install-decline:active {
   background: rgba(255, 255, 255, 0.06);
   color: #ffffff;
+}
+
+/* The 'hidden' class hides every element except these two, which animate out */
+.hidden:not(#scroll-wheel-panel):not(#touch-ripple) {
+  display: none !important;
 }

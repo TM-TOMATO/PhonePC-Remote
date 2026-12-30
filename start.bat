@@ -13,13 +13,21 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
+python -c "import importlib.util as u, sys; sys.exit(any(u.find_spec(m) is None for m in ('aiohttp','qrcode','PIL','cv2','mss','numpy','pyaudiowpatch')))"
+if %errorlevel% neq 0 (
+    echo [*] Installing dependencies...
+    python -m pip install -r requirements.txt
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Installing the dependencies failed.
+        pause
+        exit /b 1
+    )
+)
+
 python main.py %*
 if %errorlevel% neq 0 (
     echo.
-    echo [*] Checking and installing dependencies...
-    pip install -r requirements.txt
-    echo.
-    echo [*] Restarting PhonePC Remote...
-    python main.py %*
+    echo [!] PhonePC Remote stopped with an error.
     pause
 )

@@ -8,47 +8,60 @@
 ## 🌟 핵심 특징
 
 1. **내 컴퓨터에서 로컬로 직접 동작하는 파이썬 서버**
-   - 무거운 외부 클라우드 중계기 없이, 컴퓨터 주인(Host)의 PC에서 순수 파이썬으로 가볍고 빠르게 동작합니다.
-   - `실행.bat` 더블클릭 한 번으로 0.2초 만에 구동됩니다.
+   - 컴퓨터 주인(Host)의 PC에서 순수 파이썬으로 가볍게 동작합니다.
+   - `실행.bat` 더블클릭 한 번으로 실행됩니다.
+   - 창을 닫아도 알림 영역(트레이)에서 계속 실행되어, 스마트폰에서 언제든 연결할 수 있습니다.
 2. **웹 접속 시 스마트 앱 설치 안내**
    - 모바일 브라우저로 접속 시 전용 앱 설치 안내 창이 팝업됩니다.
    - **[📲 전용 앱 설치]** 선택 시 안드로이드 APK 파일이 즉시 다운로드되어 설치를 돕습니다.
    - **[🌐 웹으로 계속하기]** 선택 시 별도 설치 없이 모바일 웹 화면에서 바로 원격 제어가 시작됩니다.
-3. **동일 Wi-Fi 로컬(초고속) & 인터넷 터널(어디서나) 듀얼 모드**
-   - **📶 로컬 Wi-Fi 모드**: 같은 공유기 환경에서 0ms 수준의 초저지연 직접 스트리밍
-   - **🌍 인터넷 터널 모드**: Cloudflare 보안 터널을 통해 공유기 포트포워딩 없이 외부/LTE 망 어디서나 원클릭 연결
+3. **동일 Wi-Fi 로컬 & 인터넷 터널(어디서나) 듀얼 모드** (PC 창에서 하나를 고르며, 고른 모드는 다음 실행에도 유지됩니다)
+   - **📶 Wi-Fi 로컬 모드**: 같은 공유기 안에서 PC와 직접 연결합니다. 인터넷 터널은 꺼지므로 외부에서는 접속할 수 없습니다.
+   - **🌍 인터넷 터널 모드** (기본값): Cloudflare 터널로 공개 주소를 만들어 공유기 설정 없이 외부/LTE 망에서도 연결합니다. 같은 Wi-Fi에서 직접 연결하는 것도 그대로 됩니다. 주소는 PC 프로그램을 다시 시작하거나 [갱신]을 누를 때마다 바뀝니다.
 4. **실시간 PC 사운드 & 고화질 화면 공유**
    - Windows WASAPI Loopback을 통한 고음질 스테레오 사운드 동기화
-   - FHD 해상도(30 FPS) 초저지연 화면 전송 및 노란색 마우스 포인터 오버레이
+   - FHD 해상도(최대 30 FPS) 저지연 화면 전송 및 노란색 마우스 포인터 오버레이
 5. **모바일 최적화 터치 & 제어 도구**
    - **직접 터치(Direct Touch)**: 스마트폰 화면의 아이콘이나 창을 콕 찍어 바로 클릭 & 더블클릭
    - **가상 트랙패드**: 노트북 터치패드처럼 조작 (설정에서 0.4x ~ 2.5x 감도 조절)
    - **화면 핀치 줌(확대/축소)**: 두 손가락 핀치 제스처로 작은 글씨도 시원하게 확대
    - **스마트 Shift 가상 키보드**: 짧게 탭하면 토글, 길게 누르면 홀드 기능 및 25%~100% 투명도 조절
    - **360° 회전 방사형(Radial) 메뉴**: 엄지손가락으로 드래그하여 회전 가능한 플로팅 메뉴
-   - **저장된 컴퓨터(원클릭 접속)**: PC에서 본인 확인 승인 한 번으로 다음부터 비밀번호/QR 없이 즉시 연결
+   - **저장된 컴퓨터(원클릭 접속)**: PC에서 본인 확인 승인 한 번으로 다음부터 비밀번호/QR 없이 즉시 연결 ([등록과 해제 방법](#-저장된-컴퓨터-등록과-해제))
 
 ---
 
 ## 📥 다운로드 (Download)
 
-최신 버전(v2.2.0)을 GitHub Releases에서 다운로드하실 수 있습니다:
-👉 **[GitHub Releases v2.2.0 바로가기](https://github.com/TM-TOMATO/PhonePC-Remote/releases/tag/v2.2.0)**
+최신 버전은 GitHub Releases에서 다운로드하실 수 있습니다. 파일 이름의 `<버전>` 자리에는 버전 번호가 들어갑니다.
+👉 **[최신 버전 바로가기](https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest)**
 
-| 파일명 | 종류 | 설명 | 다운로드 |
-|---|---|---|---|
-| **`PhonePC_Remote_v2.2.0_Setup.exe`** | PC용 윈도우 설치형 | 파이썬 미설치 PC에서도 즉시 실행 가능한 독립 설치형 파일 (권장) | [다운로드](https://github.com/TM-TOMATO/PhonePC-Remote/releases/download/v2.2.0/PhonePC_Remote_v2.2.0_Setup.exe) |
-| **`PhonePC_Remote_v2.2.0_Windows_Portable.zip`** | PC용 파이썬 포터블 | 압축 풀고 `실행.bat`으로 0.2초 즉시 구동되는 초경량 패키지 | [다운로드](https://github.com/TM-TOMATO/PhonePC-Remote/releases/download/v2.2.0/PhonePC_Remote_v2.2.0_Windows_Portable.zip) |
-| **`PhonePC_Remote_v2.2.0.apk`** | 스마트폰용 앱 | Android 14+ 지원, 카메라 QR 스캔 탑재 초경량 앱 (119KB) | [다운로드](https://github.com/TM-TOMATO/PhonePC-Remote/releases/download/v2.2.0/PhonePC_Remote_v2.2.0.apk) |
+| 파일명 | 종류 | 설명 |
+|---|---|---|
+| **`PhonePC_Remote_v<버전>_Setup.exe`** | PC용 윈도우 설치형 (권장) | 파이썬이 없는 PC에서도 실행되는 설치 파일 (약 100MB) |
+| **Source code (zip)** | PC용 소스코드 | 파이썬 3.10 이상이 설치된 PC에서 압축을 풀고 `실행.bat`으로 실행 (2.3.0부터 포터블 압축 파일은 따로 올리지 않습니다) |
+| **`PhonePC_Remote_v<버전>.apk`** | 스마트폰용 앱 | Android 7.0 이상, 카메라 QR 스캔 포함 (약 140KB) |
+
+APK와 설치 파일은 반드시 위 페이지에서만 받으세요.
 
 ---
 
 ## 🚀 PC 호스트 (서버) 실행 방법
 
 ### 방법 1: 윈도우 설치형 (`_Setup.exe`)
-- `PhonePC_Remote_v2.2.0_Setup.exe`를 다운로드하여 실행하면 바탕화면에 바로가기가 생성되고 파이썬 설치 없이도 즉시 작동합니다.
+- [최신 버전](https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest)의 `_Setup.exe` 파일을 다운로드하여 실행하면 파이썬 설치 없이 바로 쓸 수 있습니다.
+- 바탕화면 바로가기는 설치 중에 **바탕 화면에 바로 가기 만들기**를 선택했을 때만 생깁니다.
+- 새 버전은 그냥 덮어서 설치하면 됩니다. ID, PIN, 저장된 스마트폰은 유지됩니다.
+- 프로그램을 제거하면 ID, PIN, 저장된 스마트폰 목록도 함께 삭제됩니다.
+
+### 창 닫기와 종료
+- 창의 **X**를 누르면 창만 닫히고 프로그램은 알림 영역(트레이)에서 계속 실행됩니다. 트레이 아이콘을 누르거나 프로그램을 다시 실행하면 창이 다시 열립니다.
+- 완전히 끝내려면 창의 **[종료]** 버튼이나 트레이 아이콘 오른쪽 클릭 메뉴의 **종료**를 누르세요.
+- **PC를 켜면 자동 실행**: 설치할 때 **[Windows를 시작할 때 자동 실행]**을 선택하면 로그인할 때 트레이에서 조용히 시작합니다. 밖에서 쓰려면 켜 두세요. PC를 다시 시작한 뒤에도 바로 연결할 수 있습니다. (직접 실행할 때는 `--tray` 옵션)
+- 다른 프로그램이 8080 포트를 쓰고 있다면 환경 변수 `PHONEPC_PORT`에 다른 포트 번호(1024~65535)를 넣고 실행하세요.
 
 ### 방법 2: 파이썬 포터블 또는 소스코드 직접 실행
+파이썬 3.10 이상이 필요합니다.
 1. 압축 해제 후 **`실행.bat`**을 더블클릭합니다.
    *(필수 패키지가 없을 경우 자동으로 `pip install -r requirements.txt`가 실행된 후 호스트가 시작됩니다)*
 2. 또는 터미널에서 직접 실행:
@@ -62,14 +75,36 @@
 ## 📱 스마트폰에서 연결하는 방법
 
 ### 방법 1: 전용 안드로이드 앱으로 연결 (권장)
-1. 스마트폰에 [PhonePC_Remote_v2.2.0.apk](https://github.com/TM-TOMATO/PhonePC-Remote/releases/download/v2.2.0/PhonePC_Remote_v2.2.0.apk)를 다운로드하여 설치합니다.
-2. 앱 실행 후 **[📷 PC 화면의 QR 코드 스캔]**을 누르고 PC 모니터의 QR 코드를 비추면 즉시 연결됩니다!
+1. 스마트폰에서 [최신 버전](https://github.com/TM-TOMATO/PhonePC-Remote/releases/latest)의 `.apk` 파일을 다운로드하여 설치합니다.
+2. 앱 실행 후 **[📷 QR 코드로 연결 (카메라 스캔)]**을 누르고 PC 모니터의 QR 코드를 비추면 즉시 연결됩니다!
 
 ### 방법 2: 웹 브라우저로 연결
 1. 스마트폰 웹 브라우저(Chrome, Safari 등)에서 PC 화면에 표시된 주소를 입력하거나 QR 코드를 촬영합니다.
 2. 접속 시 나타나는 안내 창에서:
    - **[📲 전용 앱 설치하기]**: APK 다운로드 후 앱으로 전환
    - **[🌐 웹으로 계속하기]**: 설치 없이 브라우저에서 바로 원격 제어 이용
+
+### 💾 저장된 컴퓨터 등록과 해제
+- **등록**: 연결된 상태에서 스마트폰의 **[💾 PC 저장]**을 누르고, PC 화면에 뜨는 확인 창에서 **예**를 누릅니다. 확인 창이 떠 있는 동안에는 스마트폰 조작이 잠기므로 PC 앞에서 직접 눌러야 합니다.
+- **스마트폰에서 해제**: 저장된 컴퓨터 목록에서 🗑️를 누릅니다. PC가 켜져 있고 연결할 수 있으면 PC 쪽 등록도 함께 취소됩니다.
+- **주소가 바뀌었을 때**: 스마트폰은 PC의 Wi-Fi 주소와 인터넷 주소를 둘 다 기억하고, 연결할 때 모두 시도해서 먼저 응답하는 쪽으로 연결합니다. 연결될 때마다 PC의 최신 주소를 다시 저장합니다.
+  - PC와 같은 Wi-Fi에 있으면 인터넷 주소가 바뀌어도 바로 연결됩니다.
+  - 밖에서는 마지막으로 연결한 뒤 인터넷 주소가 바뀌지 않았다면 바로 연결됩니다. PC 프로그램을 끄지 않고 트레이에 두면 주소가 유지됩니다.
+  - 밖(LTE 등)에 있는 동안 PC 프로그램이 다시 시작되어 인터넷 주소가 바뀌어도 자동으로 찾아 연결합니다. PC가 새 주소를 암호화해 주소 중계 서버에 올려 두고, 스마트폰이 연결할 때 그것을 읽습니다. PC 프로그램이 다시 시작된 직후에는 새 주소가 퍼지는 데 30초쯤 걸릴 수 있습니다.
+  - 주소 중계 서버에 닿지 못할 때는 같은 Wi-Fi에서 한 번 연결하거나 QR 코드를 한 번 스캔하면 새 주소가 저장됩니다.
+- **PC에서 해제**: PC 창의 **[모두 해제]**를 누르면 등록한 스마트폰이 모두 해제되고 연결도 끊깁니다. 스마트폰을 잃어버렸다면 바로 누르세요. PIN을 바꾸는 것만으로는 저장된 스마트폰이 해제되지 않습니다.
+
+---
+
+## 🔒 보안 안내
+
+- **2.2.0 이하에서 업데이트했다면 PC 창에서 [새 PIN]을 누르세요.** 이전 버전은 접속 주소만 알면 ID와 PIN을 볼 수 있었습니다. 모르는 기기가 등록되었을 수 있다면 [모두 해제]도 누른 뒤 다시 등록하세요.
+- **인터넷 터널 모드**에서는 PC가 공개 인터넷 주소를 갖습니다. ID와 PIN을 아는 사람은 누구나 PC를 조작할 수 있습니다. QR 코드와 접속 링크에는 PIN이 들어 있으니 다른 사람에게 보내지 마세요. 외부 접속이 필요 없을 때는 Wi-Fi 로컬 모드를 쓰세요.
+- **같은 Wi-Fi에서 `http://` 주소로 직접 연결하는 통신은 암호화되지 않습니다.** 같은 네트워크의 다른 사람이 화면, 입력 내용, PIN을 엿볼 수 있으므로 집처럼 믿을 수 있는 Wi-Fi에서만 쓰세요. 카페 같은 공용 Wi-Fi에서는 HTTPS로 연결되는 인터넷 터널 모드의 QR 코드를 쓰세요.
+- 저장된 컴퓨터에 연결할 때 스마트폰은 저장된 토큰 자체를 보내지 않습니다. PC가 먼저 토큰을 알고 있음을 증명해야 하므로, PC의 예전 주소를 다른 기기가 쓰고 있어도 토큰이 넘어가지 않습니다. (PC 프로그램과 앱이 모두 2.3.0 이상일 때) 다만 암호화되지 않는 같은 Wi-Fi 연결에서 통신을 중간에서 가로채는 공격까지 막지는 못합니다.
+- 로그인을 여러 번 틀리면 잠시 동안 로그인이 잠깁니다. PIN이나 ID를 바꾸면 연결되어 있던 스마트폰은 모두 끊깁니다.
+- 안드로이드 앱의 자동 업데이트는 이 저장소의 GitHub Releases에서만 파일을 받습니다.
+- **주소 중계 서버**: 인터넷 터널 모드에서 PC 프로그램은 저장된 스마트폰마다 현재 주소를 암호화해 주소 중계 서버(`phonepc-rendezvous.limpatchs.workers.dev`, 소스는 `rendezvous-worker/`)에 올립니다. 암호화 키는 그 스마트폰의 토큰에서 만들기 때문에 중계 서버는 주소를 읽을 수 없고, 주소를 알아도 로그인에는 여전히 토큰이나 PIN이 필요합니다. 저장된 스마트폰이 없거나 Wi-Fi 로컬 모드이면 아무것도 올리지 않습니다. 쓰지 않으려면 환경 변수 `PHONEPC_RENDEZVOUS`를 `off`로, 직접 운영하는 중계 서버를 쓰려면 그 `https://` 주소로 설정하고 PC 프로그램을 실행하세요(앱 쪽 주소는 `web/app.js`의 `RELAY_URL`).
 
 ---
 
@@ -78,21 +113,54 @@
 ```
 phone-connect/
 ├── main.py                  # 통합 메인 진입점
-├── gui_app.py               # Tkinter GUI 호스트, 터널 및 인증 관리
-├── server.py                # 터미널 기반 CLI 호스트
+├── gui_app.py               # Tkinter GUI 호스트 (기본)
+├── server.py                # 터미널 기반 CLI 호스트 (python main.py --cli)
+├── host_core.py             # 두 호스트의 공통 기능: 웹 서버, 로그인, 저장된 기기, 화면 전송
+├── tunnel.py                # Cloudflare 터널 실행 및 재연결
+├── tray.py                  # 알림 영역(트레이) 아이콘
+├── rendezvous.py            # 바뀐 주소를 주소 중계 서버에 올리기
+├── rendezvous-worker/       # 주소 중계 서버 (Cloudflare Worker) 소스
+├── confirm_dialog.py        # PC 저장 확인 창
 ├── screen_streamer.py       # mss & OpenCV 초저지연 화면 캡처 및 MJPEG 스트리머
 ├── audio_streamer.py        # WASAPI Loopback 오디오 캡처 & PCM 브로드캐스터
-├── input_controller.py      # pyautogui 기반 마우스/키보드 네이티브 제어기
+├── input_controller.py      # 마우스/키보드 네이티브 제어기
 ├── requirements.txt         # 파이썬 의존성 패키지 목록
+├── tests/                   # 자동 테스트
 ├── 실행.bat / start.bat      # 원클릭 실행 스크립트
 ├── start_background.vbs     # 콘솔 창 없는 백그라운드 런처
-├── PhonePC_Remote_v2.2.0.apk # 119 KB 안드로이드 네이티브 앱
+├── PhonePC_Remote_v*.apk    # 빌드된 안드로이드 앱 (web/ 안에도 같은 파일)
+├── build_apk.ps1            # 안드로이드 앱 빌드
+├── PhonePC_Remote.spec      # PC용 exe 빌드 (PyInstaller)
+├── installer.iss            # PC용 설치 파일 빌드 (Inno Setup)
 ├── web/                     # 모바일 웹 컨트롤러 프론트엔드
 │   ├── index.html           # 반응형 컨트롤러 및 인증 UI
 │   ├── app.js               # WebSocket 통신, 멀티터치, 가상 키보드 제어
 │   └── style.css            # 다크 테마 Cyber UI 스타일시트
-└── android/                 # 안드로이드 스튜디오 네이티브 프로젝트 (SDK 34)
+├── android/                 # 안드로이드 네이티브 앱 (SDK 34)
+└── mobile-app/              # 사용하지 않는 Expo 시제품
 ```
+
+---
+
+## 📦 배포 파일 빌드 (개발자용)
+
+exe 안에 `web/` 폴더(APK 포함)가 들어가고 설치 파일 안에 exe가 들어가므로, 아래 순서를 지켜야 합니다.
+
+0. **버전 올리기**: `android/app/src/main/AndroidManifest.xml`(`versionCode`, `versionName`), `android/app/build.gradle`, `host_core.py`, `web/app.js`, `installer.iss`의 버전을 모두 같게 맞춥니다. `versionCode`가 커지지 않으면 앱이 업데이트를 설치하지 않습니다.
+1. **안드로이드 앱**: `web/`을 앱에 복사하고 APK를 빌드한 뒤 프로젝트 폴더와 `web/`에 저장합니다. 필요한 도구와 서명 키는 [android/README.md](android/README.md)를 참고하세요.
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\build_apk.ps1
+   ```
+2. **PC용 exe**: [cloudflared](https://github.com/cloudflare/cloudflared/releases/latest)의 `cloudflared-windows-amd64.exe`를 받아 프로젝트 폴더에 `cloudflared.exe`로 저장한 뒤 실행합니다. 결과는 `dist\PhonePC_Remote.exe`입니다.
+   ```powershell
+   pip install -r requirements.txt pyinstaller
+   pyinstaller PhonePC_Remote.spec
+   ```
+3. **설치 파일**: [Inno Setup 6](https://jrsoftware.org/isinfo.php)의 `ISCC.exe`로 컴파일합니다. 결과는 `PhonePC_Remote_v<버전>_Setup.exe`입니다.
+   ```powershell
+   & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
+   ```
+4. **GitHub Release**: 태그를 `v<버전>`으로 만들고 설치 파일과 APK를 함께 올립니다. 앱과 PC 프로그램은 최신 Release를 보고 업데이트를 알립니다.
 
 ---
 

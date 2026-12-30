@@ -5,10 +5,4 @@ echo ===================================================
 echo     PhonePC Remote - Anywhere Tunnel Server
 echo ===================================================
 echo.
-echo [*] Starting server with Internet Tunnel...
-python server.py --tunnel
-if errorlevel 1 (
-    echo.
-    echo [!] Server stopped with error.
-    pause
-)
+call start.bat --cli --tunnel
